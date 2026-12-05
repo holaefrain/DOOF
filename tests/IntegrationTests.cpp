@@ -21,6 +21,11 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <new>
+#include <thread>
+#include <chrono>
+#include <atomic>
+#include <cstdlib>
 #include <functional>
 #include <vector>
 
@@ -33,6 +38,41 @@
 // comments. Run this target before a phase's final verify pass, or whenever
 // changing PluginProcessor-level behaviour (state serialisation, the full
 // signal path end to end, etc).
+
+// ── Allocation counting, for Phase 8's "never allocates" check ───────────────
+//
+// The global operator new is replaced in this test binary so a test can count the allocations one
+// thread makes between start() and stop() - the audio thread's, in Phase8VerifyTest. Counting is
+// per thread, so the message thread and other threads allocating meanwhile are not counted.
+namespace AllocationCounter
+{
+    thread_local bool counting = false;
+    thread_local std::int64_t counted = 0;
+
+    inline void reset() noexcept { counted = 0; }
+    inline void start() noexcept { counting = true; }
+    inline void stop() noexcept { counting = false; }
+    inline std::int64_t count() noexcept { return counted; }
+}
+
+void* operator new(std::size_t size)
+{
+    if (AllocationCounter::counting)
+        ++AllocationCounter::counted;
+    if (void* p = std::malloc(size == 0 ? 1 : size))
+        return p;
+    throw std::bad_alloc();
+}
+
+void* operator new[](std::size_t size)
+{
+    return ::operator new(size);
+}
+
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 // Phase3PresetRoundTripTest — Phase 3 §6 Verify: "Save to .doof, alter the
 // patch, reload — the reloaded render null-matches the original." Exercises
@@ -6217,6 +6257,503 @@ public:
 };
 
 static Phase8EditorTest phase8EditorTest;
+
+// Phase8VerifyTest — §6's Phase 8 verify list, end to end through the real processor, against the
+// thresholds fixed before the build (dev-log 2026-12-05, round 2):
+//   - a band swept with a sine: the measured gain follows the design, and at the band's frequency
+//     is what the control says within 0.1 dB - bells, shelves (half their gain at the corner), cuts
+//     (-3 dB at Q 0.71, every slope), the notch (below -40 dB) - at 44.1, 48 and 96 kHz, at 3, 4
+//     and 8 bands
+//   - a 1 kHz and a 50 Hz sine read on the analyzer at their own frequency and level, at 0, -20 and
+//     -40 dBFS, 44.1 to 96 kHz
+//   - with the analyzer active - its consumer stalled, or busy on another thread - the audio thread
+//     never waits and never allocates
+//   - CPU within round 1 and 3's budget (gated in an optimised build; a Debug build only reports it)
+//   - a flat Output EQ leaves the output bit-identical, with the analyzer running or not
+class Phase8VerifyTest : public juce::UnitTest
+{
+public:
+    Phase8VerifyTest() : juce::UnitTest("Phase8Verify") {}
+
+    void runTest() override
+    {
+        testSweep();
+        testAnalyzerReadsSines();
+        testFlatIsBitIdentical();
+        testNoBlockingNoAllocation();
+        testCpu();
+    }
+
+private:
+    // Renders `seconds` at a sample rate after a note-on at sample 0.
+    static std::vector<float> renderAt(DOOFAudioProcessor& p, double rate, double seconds)
+    {
+        constexpr int block = 512;
+        p.prepareToPlay(rate, block);
+        const int total = (int) (seconds * rate);
+        std::vector<float> left;
+        for (int start = 0; start < total; start += block)
+        {
+            const int n = juce::jmin(block, total - start);
+            juce::AudioBuffer<float> buffer(2, n);
+            juce::MidiBuffer midi;
+            if (start == 0)
+                midi.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8) 100), 0);
+            p.processBlock(buffer, midi);
+            left.insert(left.end(), buffer.getReadPointer(0), buffer.getReadPointer(0) + n);
+        }
+        return left;
+    }
+
+    // Hann-windowed Goertzel amplitude at exactly hz over [fromSec, toSec), at any rate.
+    static double amplitudeAt(const std::vector<float>& x, double rate, double hz, double fromSec, double toSec)
+    {
+        const int start = (int) (fromSec * rate), length = (int) ((toSec - fromSec) * rate);
+        const double coeff = 2.0 * std::cos(juce::MathConstants<double>::twoPi * hz / rate);
+        double s1 = 0.0, s2 = 0.0, windowSum = 0.0;
+        for (int n = 0; n < length; ++n)
+        {
+            const double w = 0.5 * (1.0 - std::cos(juce::MathConstants<double>::twoPi * n / (length - 1)));
+            const double v = x[(size_t) (start + n)] * w + coeff * s1 - s2;
+            s2 = s1;
+            s1 = v;
+            windowSum += w;
+        }
+        return 2.0 * std::sqrt(juce::jmax(0.0, s1 * s1 + s2 * s2 - coeff * s1 * s2)) / windowSum;
+    }
+
+    struct SweepCase
+    {
+        juce::String label;
+        OutputEQ::BandType type;
+        OutputEQ::Slope slope;
+        float gainDb, q;
+        int band, bandCount;
+        double atBandDb;   // what the control says at the band's frequency; NaN = a notch
+    };
+
+    void testSweep()
+    {
+        beginTest("A band swept with a sine through the processor: the gain follows the design, and is the control's at the band frequency");
+        using namespace Phase8Fixtures;
+        using OutputEQ::BandType;
+        using OutputEQ::Slope;
+
+        const double notch = std::numeric_limits<double>::quiet_NaN();
+        const std::vector<SweepCase> cases {
+            { "Bell +6 dB, band 1 of 3",       BandType::bell,      Slope::db24,  6.0f, 1.0f,  0, 3,  6.0 },
+            { "Low Shelf +6 dB, band 4 of 4",  BandType::lowShelf,  Slope::db24,  6.0f, 0.71f, 3, 4,  3.0 },
+            { "High Shelf -6 dB, band 8 of 8", BandType::highShelf, Slope::db24, -6.0f, 0.71f, 7, 8, -3.0 },
+            { "Low Cut 12 dB/oct",             BandType::lowCut,    Slope::db12,  0.0f, (float) OutputEQ::kFlatQ, 4, 8, -3.0103 },
+            { "Low Cut 24 dB/oct",             BandType::lowCut,    Slope::db24,  0.0f, (float) OutputEQ::kFlatQ, 4, 8, -3.0103 },
+            { "Low Cut 48 dB/oct",             BandType::lowCut,    Slope::db48,  0.0f, (float) OutputEQ::kFlatQ, 4, 8, -3.0103 },
+            { "High Cut 12 dB/oct",            BandType::highCut,   Slope::db12,  0.0f, (float) OutputEQ::kFlatQ, 5, 8, -3.0103 },
+            { "High Cut 24 dB/oct",            BandType::highCut,   Slope::db24,  0.0f, (float) OutputEQ::kFlatQ, 5, 8, -3.0103 },
+            { "High Cut 48 dB/oct",            BandType::highCut,   Slope::db48,  0.0f, (float) OutputEQ::kFlatQ, 5, 8, -3.0103 },
+            { "Notch Q 4",                     BandType::notch,     Slope::db24,  0.0f, 4.0f,  6, 8,  notch },
+        };
+
+        constexpr double bandHz = 1000.0;
+        const double sweep[] { 500.0, 707.0, 1000.0, 1414.0, 2000.0 };
+        double worstFollow = 0.0, worstAtBand = 0.0;
+        int measured = 0;
+
+        for (const double rate : { 44100.0, 48000.0, 96000.0 })
+        {
+            std::map<double, std::vector<float>> flat;
+            for (const double hz : sweep)
+            {
+                DOOFAudioProcessor p;
+                steadyTone(p, 0, hz);
+                flat[hz] = renderAt(p, rate, 0.3);
+            }
+
+            for (const auto& c : cases)
+            {
+                OutputEQ::BandSettings settings;
+                settings.type = c.type;
+                settings.frequency = bandHz;
+                settings.gainDb = c.gainDb;
+                settings.q = c.q;
+                settings.slope = c.slope;
+                const auto design = OutputEQ::design(settings, rate);
+
+                for (const double hz : sweep)
+                {
+                    DOOFAudioProcessor p;
+                    steadyTone(p, 0, hz);
+                    setBandCount(p, c.bandCount);
+                    setBand(p, c.band, c.type, (float) bandHz, c.gainDb, c.q);
+                    set(p, ParamIDs::eqBandSlope(c.band), (float) (int) c.slope);
+                    const auto out = renderAt(p, rate, 0.3);
+
+                    const double gainDb = toDb(amplitudeAt(out, rate, hz, 0.15, 0.3) / amplitudeAt(flat[hz], rate, hz, 0.15, 0.3));
+                    const auto where = c.label + " at " + juce::String(hz) + " Hz, " + juce::String(rate) + " Hz";
+                    ++measured;
+
+                    if (std::isnan(c.atBandDb) && juce::exactlyEqual(hz, bandHz))
+                    {
+                        expectLessThan(gainDb, -40.0, where);
+                        continue;
+                    }
+
+                    const double designed = OutputEQ::magnitudeDb(design, hz, rate);
+                    worstFollow = juce::jmax(worstFollow, std::abs(gainDb - designed));
+                    expectWithinAbsoluteError(gainDb, designed, 0.1, where + ": follows the design");
+
+                    if (juce::exactlyEqual(hz, bandHz))
+                    {
+                        worstAtBand = juce::jmax(worstAtBand, std::abs(gainDb - c.atBandDb));
+                        expectWithinAbsoluteError(gainDb, c.atBandDb, 0.1, where + ": what the control says");
+                    }
+                }
+            }
+        }
+
+        logMessage("  " + juce::String(measured) + " points measured; worst difference from the design "
+                   + juce::String(worstFollow, 3) + " dB, from the control at the band frequency " + juce::String(worstAtBand, 3) + " dB");
+
+        // Bite: the sweep resolves a mistuned band. A bell 10% off its frequency, measured against the
+        // design at the right frequency, misses by well over the tolerance on its shoulders.
+        DOOFAudioProcessor p, reference;
+        steadyTone(p, 0, 707.0);
+        steadyTone(reference, 0, 707.0);
+        setBand(p, 1, BandType::bell, 1100.0f, 6.0f);
+        OutputEQ::BandSettings intended;
+        intended.type = BandType::bell;
+        intended.frequency = bandHz;
+        intended.gainDb = 6.0;
+        intended.q = 1.0;
+        const double measuredDb = toDb(amplitudeAt(renderAt(p, 44100.0, 0.3), 44100.0, 707.0, 0.15, 0.3)
+                                       / amplitudeAt(renderAt(reference, 44100.0, 0.3), 44100.0, 707.0, 0.15, 0.3));
+        expectGreaterThan(std::abs(measuredDb - OutputEQ::magnitudeDb(OutputEQ::design(intended, 44100.0), 707.0, 44100.0)), 0.3,
+                          "a 10% mistuning is caught");
+    }
+
+    void testAnalyzerReadsSines()
+    {
+        beginTest("A 1 kHz and a 50 Hz sine through the processor read on the analyzer at their frequency and level, 0 to -40 dBFS, 44.1 to 96 kHz");
+        using namespace Phase8Fixtures;
+
+        std::vector<double> grid;
+        for (int i = 0; i < 760; ++i)
+            grid.push_back(20.0 * std::pow(1000.0, i / 759.0));
+
+        double worstLevel = 0.0, worstFrequency = 0.0;
+        for (const double rate : { 44100.0, 48000.0, 96000.0 })
+            for (const double hz : { 1000.0, 50.0 })
+                for (const float levelDb : { 0.0f, -20.0f, -40.0f })
+                {
+                    DOOFAudioProcessor p;
+                    steadyTone(p, 0, hz);
+                    set(p, ParamIDs::layerLevel(0), juce::Decibels::decibelsToGain(levelDb));
+                    p.prepareToPlay(rate, kBlock);
+
+                    auto& tap = p.getAnalyzerTap();
+                    tap.setActive(true);
+                    Analyzer analyzer(tap);
+                    analyzer.restart();
+
+                    // The first window takes in the note's start; it is let fall away, and what follows
+                    // is the steady sine.
+                    const int window = analyzer.getFftSize();
+                    juce::AudioBuffer<float> buffer(2, kBlock);
+                    for (int done = 0, block = 0; done < 3 * window; done += kBlock, ++block)
+                    {
+                        juce::MidiBuffer midi;
+                        if (block == 0)
+                            midi.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8) 100), 0);
+                        p.processBlock(buffer, midi);
+                        analyzer.update(0.0);
+                        if (done < window && done + kBlock >= window)
+                            analyzer.update(10.0);
+                    }
+                    tap.setActive(false);
+
+                    std::vector<float> levels(grid.size());
+                    analyzer.buildCurve(Analyzer::Trace::output, grid.data(), (int) grid.size(), levels.data());
+                    const auto loudest = std::max_element(levels.begin(), levels.end());
+                    const double peakHz = grid[(size_t) (loudest - levels.begin())];
+
+                    worstLevel = juce::jmax(worstLevel, (double) std::abs(*loudest - levelDb));
+                    worstFrequency = juce::jmax(worstFrequency, std::abs(peakHz / hz - 1.0));
+                    const auto where = juce::String(hz) + " Hz at " + juce::String(levelDb) + " dBFS, " + juce::String(rate) + " Hz";
+                    expectWithinAbsoluteError(*loudest, levelDb, 0.5f, where + ": level");
+                    expectWithinAbsoluteError(peakHz / hz, 1.0, 0.01, where + ": frequency");
+                }
+
+        logMessage("  worst level error " + juce::String(worstLevel, 3) + " dB, worst frequency error "
+                   + juce::String(100.0 * worstFrequency, 3) + "%");
+    }
+
+    void testFlatIsBitIdentical()
+    {
+        beginTest("A flat Output EQ leaves a full kick bit-identical, whether the analyzer is running or not");
+        using namespace Phase8Fixtures;
+
+        auto kick = [](DOOFAudioProcessor& p)
+        {
+            set(p, ParamIDs::layerType(1), (float) (int) ParamIDs::LayerType::click);
+            set(p, ParamIDs::layerRoute(1), (float) (int) FX::Route::insertA);
+            p.setFXSlotModule(kInsertA1, FX::ModuleType::tube);
+            p.setFXSlotModule(kMaster1, FX::ModuleType::compressor);
+        };
+
+        DOOFAudioProcessor off, flat, tapped;
+        for (auto* p : { &off, &flat, &tapped })
+            kick(*p);
+        set(off, ParamIDs::eqOn, 0.0f);
+        setBandCount(flat, 8);   // eight flat bands are still no EQ
+
+        const auto reference = render(off, 0.5);
+        const auto withEQ = render(flat, 0.5);
+        Render withAnalyzer;
+        renderTapped(tapped, (int) (0.5 * kSr), { 0 }, kBlock, kBlock, &withAnalyzer);
+
+        expect(identical(reference.left, withEQ.left) && identical(reference.right, withEQ.right), "Flat EQ");
+        expect(identical(reference.left, withAnalyzer.left) && identical(reference.right, withAnalyzer.right), "Analyzer running");
+    }
+
+    void testNoBlockingNoAllocation()
+    {
+        beginTest("With the analyzer active - its reader stalled, or busy on another thread - the audio thread never waits and never allocates");
+        using namespace Phase8Fixtures;
+        constexpr double rate = 48000.0;
+        const double blockMs = 1000.0 * kBlock / rate;
+
+        auto prepared = [](DOOFAudioProcessor& p)
+        {
+            steadyTone(p, 0, 200.0);
+            setBand(p, 1, OutputEQ::BandType::bell, 200.0f, 6.0f);
+            setBand(p, 2, OutputEQ::BandType::highShelf, 4000.0f, -3.0f);
+            p.prepareToPlay(rate, kBlock);
+        };
+
+        juce::AudioBuffer<float> buffer(2, kBlock);
+        juce::MidiBuffer silence, hit;
+        hit.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8) 100), 17);
+
+        // Runs `count` blocks as the audio thread: a hit every ~0.5 s, each block timed, allocations
+        // on this thread counted. paced = in real time, as a host would call it.
+        struct Run { double worstMs = 0.0, medianMs = 0.0; std::int64_t allocations = 0; };
+        auto runAudio = [&](DOOFAudioProcessor& p, int count, bool paced)
+        {
+            std::vector<double> times;
+            times.reserve((size_t) count);
+            for (int i = 0; i < 4; ++i)
+                p.processBlock(buffer, silence);   // warmed up first
+
+            const auto start = std::chrono::steady_clock::now();
+            AllocationCounter::reset();
+            for (int i = 0; i < count; ++i)
+            {
+                if (paced)
+                    std::this_thread::sleep_until(start + std::chrono::microseconds((std::int64_t) (i * blockMs * 1000.0)));
+
+                const auto t0 = juce::Time::getHighResolutionTicks();
+                AllocationCounter::start();
+                p.processBlock(buffer, i % 47 == 0 ? hit : silence);
+                AllocationCounter::stop();
+                times.push_back(juce::Time::highResolutionTicksToSeconds(juce::Time::getHighResolutionTicks() - t0) * 1000.0);
+            }
+
+            Run run;
+            run.allocations = AllocationCounter::count();
+            run.worstMs = *std::max_element(times.begin(), times.end());
+            std::nth_element(times.begin(), times.begin() + (std::ptrdiff_t) times.size() / 2, times.end());
+            run.medianMs = times[times.size() / 2];
+            return run;
+        };
+
+        // Stalled: the EQ page is open but its timer never runs. 20 s of audio into a queue that
+        // holds about 1.4 s - it fills, and the audio thread drops spans rather than wait.
+        {
+            DOOFAudioProcessor p;
+            prepared(p);
+            p.getAnalyzerTap().setActive(true);
+            const auto run = runAudio(p, (int) (20.0 * rate) / kBlock, false);
+            p.getAnalyzerTap().setActive(false);
+
+            logMessage("  reader stalled: median block " + juce::String(run.medianMs, 3) + " ms, worst " + juce::String(run.worstMs, 3)
+                       + " ms of " + juce::String(blockMs, 1) + " ms, " + juce::String(p.getAnalyzerTap().getNumDropped())
+                       + " samples dropped, " + juce::String(run.allocations) + " allocations");
+            expectGreaterThan(p.getAnalyzerTap().getNumDropped(), (std::int64_t) 0, "the queue filled");
+            expectEquals(run.allocations, (std::int64_t) 0, "no allocation on the audio thread");
+            expectLessThan(run.worstMs, 0.5 * blockMs, "no block waited");
+        }
+
+        // Busy: the analyzer reads continuously on another thread - FFTs and all - while the audio
+        // thread runs in real time for 2 s. Nothing is dropped, nothing waits, and the analyzer sees
+        // the boost.
+        {
+            DOOFAudioProcessor p;
+            prepared(p);
+            auto& tap = p.getAnalyzerTap();
+            tap.setActive(true);
+            Analyzer analyzer(tap);
+            analyzer.restart();
+
+            std::atomic<bool> running { true };
+            std::thread reader([&]
+            {
+                while (running.load())
+                {
+                    analyzer.update(0.0);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                analyzer.update(0.0);
+            });
+
+            const auto run = runAudio(p, (int) (2.0 * rate) / kBlock, true);
+            running = false;
+            reader.join();
+            tap.setActive(false);
+
+            const std::vector<double> at200 { 200.0 };
+            float input = 0.0f, output = 0.0f;
+            analyzer.buildCurve(Analyzer::Trace::input, at200.data(), 1, &input);
+            analyzer.buildCurve(Analyzer::Trace::output, at200.data(), 1, &output);
+
+            logMessage("  reader busy: median block " + juce::String(run.medianMs, 3) + " ms, worst " + juce::String(run.worstMs, 3)
+                       + " ms, " + juce::String(tap.getNumDropped()) + " samples dropped, " + juce::String(run.allocations)
+                       + " allocations; boost read as " + juce::String(output - input, 2) + " dB");
+            expect(tap.getNumDropped() == 0, "a reader that keeps up loses nothing");
+            expectEquals(run.allocations, (std::int64_t) 0, "no allocation on the audio thread");
+            expectLessThan(run.worstMs, 0.5 * blockMs, "no block waited");
+            expectWithinAbsoluteError(output - input, 6.0f, 0.3f);
+        }
+
+        // Bite: the counter does count - a block that allocates is caught.
+        AllocationCounter::reset();
+        AllocationCounter::start();
+        std::vector<float> allocates(16);
+        AllocationCounter::stop();
+        expectGreaterThan(AllocationCounter::count(), (std::int64_t) 0, "the allocation counter sees an allocation");
+    }
+
+    void testCpu()
+    {
+        beginTest("CPU within budget: the EQ under 1% of a core typically and 3% at worst at 48 kHz; the tap unmeasurable; under 2 ms per analyzer frame");
+        constexpr double rate = 48000.0;
+        constexpr int block = 512;
+        constexpr double seconds = 10.0;
+        const int blocks = (int) (seconds * rate) / block;
+
+#if JUCE_DEBUG
+        constexpr bool gated = false;
+        logMessage("  Debug build: measured and reported only; the budget is checked by the optimised build");
+#else
+        constexpr bool gated = true;
+#endif
+
+        juce::Random random(8);
+        std::vector<float> left((size_t) block), right((size_t) block), noiseL((size_t) block), noiseR((size_t) block);
+        for (int i = 0; i < block; ++i)
+        {
+            noiseL[(size_t) i] = 0.5f * (random.nextFloat() - 0.5f);
+            noiseR[(size_t) i] = 0.5f * (random.nextFloat() - 0.5f);
+        }
+
+        // Percent of one core: processing time over the audio's duration.
+        auto timeEQ = [&](OutputEQ::Engine& engine, const std::function<const OutputEQ::Params&(int)>& paramsFor)
+        {
+            double total = 0.0;
+            for (int b = 0; b < blocks; ++b)
+            {
+                std::copy(noiseL.begin(), noiseL.end(), left.begin());
+                std::copy(noiseR.begin(), noiseR.end(), right.begin());
+                const auto& params = paramsFor(b);
+                const auto t0 = juce::Time::getHighResolutionTicks();
+                engine.process(left.data(), right.data(), block, params);
+                total += juce::Time::highResolutionTicksToSeconds(juce::Time::getHighResolutionTicks() - t0);
+            }
+            return 100.0 * total / seconds;
+        };
+
+        // Typical: eight bells and shelves, settings still.
+        OutputEQ::Params typical;
+        typical.bandCount = 8;
+        const float gains[] { 3.0f, -4.0f, 2.0f, 5.0f, -2.5f, 1.5f, -6.0f, 4.0f };
+        for (int b = 0; b < 8; ++b)
+        {
+            auto& band = typical.bands[(size_t) b];
+            const auto defaults = OutputEQ::defaultBand(b);
+            band.type = defaults.type;
+            band.frequency = defaults.frequency;
+            band.q = defaults.q;
+            band.gainDb = gains[b];
+        }
+        OutputEQ::Engine typicalEngine;
+        typicalEngine.prepare(rate);
+        const double typicalPercent = timeEQ(typicalEngine, [&](int) -> const OutputEQ::Params& { return typical; });
+
+        // Worst: eight 48 dB cuts, all gliding all the time - the targets swap every two blocks.
+        std::array<OutputEQ::Params, 2> gliding;
+        for (int set = 0; set < 2; ++set)
+        {
+            gliding[(size_t) set].bandCount = 8;
+            for (int b = 0; b < 8; ++b)
+            {
+                auto& band = gliding[(size_t) set].bands[(size_t) b];
+                band.type = b % 2 == 0 ? OutputEQ::BandType::lowCut : OutputEQ::BandType::highCut;
+                band.slope = OutputEQ::Slope::db48;
+                band.frequency = (b % 2 == 0 ? 40.0 + 10.0 * b : 18000.0 - 1000.0 * b) * (set == 0 ? 1.0 : 1.5);
+                band.q = set == 0 ? 0.71 : 1.2;
+            }
+        }
+        OutputEQ::Engine worstEngine;
+        worstEngine.prepare(rate);
+        const double worstPercent = timeEQ(worstEngine, [&](int b) -> const OutputEQ::Params& { return gliding[(size_t) ((b / 2) % 2)]; });
+
+        // The tap's cost to the audio thread: its copy into the queue, with a reader draining it.
+        AnalyzerTap tap;
+        tap.setActive(true);
+        std::vector<float> drained((size_t) block);
+        float* destinations[AnalyzerTap::kNumChannels] { drained.data(), drained.data(), drained.data(), drained.data() };
+        double tapSeconds = 0.0;
+        for (int b = 0; b < blocks; ++b)
+        {
+            const auto t0 = juce::Time::getHighResolutionTicks();
+            tap.push(noiseL.data(), noiseR.data(), noiseL.data(), noiseR.data(), block, nullptr, 0);
+            tapSeconds += juce::Time::highResolutionTicksToSeconds(juce::Time::getHighResolutionTicks() - t0);
+            tap.read(destinations, block);
+        }
+        const double tapPercent = 100.0 * tapSeconds / seconds;
+
+        // The analyzer's work per frame on the message thread, a hit in the middle so some frames are
+        // analysed twice for the peak hold.
+        AnalyzerTap analyzerTap;
+        analyzerTap.setSampleRate(rate);
+        analyzerTap.setActive(true);
+        Analyzer analyzer(analyzerTap);
+        analyzer.restart();
+        const int frames = 48;
+        const int hop = analyzer.getFftSize() / 8;
+        const int hitAt = 20 * hop + 100;
+        for (int done = 0; done < frames * hop; done += block)
+        {
+            const int hitOffset = hitAt - done;
+            const bool hitHere = hitOffset >= 0 && hitOffset < block;
+            analyzerTap.push(noiseL.data(), noiseR.data(), noiseL.data(), noiseR.data(), block, &hitOffset, hitHere ? 1 : 0);
+        }
+        const auto t0 = juce::Time::getHighResolutionTicks();
+        analyzer.update(0.0);
+        const double msPerFrame = 1000.0 * juce::Time::highResolutionTicksToSeconds(juce::Time::getHighResolutionTicks() - t0) / frames;
+
+        logMessage("  EQ typical " + juce::String(typicalPercent, 3) + "% of a core, worst " + juce::String(worstPercent, 3)
+                   + "%; tap " + juce::String(tapPercent, 4) + "%; analyzer " + juce::String(msPerFrame, 3) + " ms per frame");
+
+        if (gated)
+        {
+            expectLessThan(typicalPercent, 1.0, "typical EQ");
+            expectLessThan(worstPercent, 3.0, "worst-case EQ");
+            expectLessThan(tapPercent, 0.1, "the tap");
+            expectLessThan(msPerFrame, 2.0, "analyzer frame");
+        }
+    }
+};
+
+static Phase8VerifyTest phase8VerifyTest;
 
 // ── Test runner entry point ────────────────────────────────────────────────────
 
