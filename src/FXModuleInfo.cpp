@@ -69,9 +69,11 @@ namespace
                           percent("Resonance", 0.0f, 100.0f, 0.0f), choice("Slope", filterSlopes, 0),
                           unused(), unused() }, 1.0f, false },
 
-            { "EQ", { decibels("Low Gain", -18.0f, 18.0f, 0.0f), hertz("Low Freq", 20.0f, 500.0f, 100.0f),
-                      decibels("Mid Gain", -18.0f, 18.0f, 0.0f), hertz("Mid Freq", 100.0f, 10000.0f, 1000.0f),
-                      decibels("High Gain", -18.0f, 18.0f, 0.0f), hertz("High Freq", 1000.0f, 20000.0f, 8000.0f) }, 1.0f, false },
+            // Displayed as "3-Band EQ" since Phase 8, beside the Output EQ (user decision 2026-12-05).
+            // Display text only: presets and automation store the index.
+            { "3-Band EQ", { decibels("Low Gain", -18.0f, 18.0f, 0.0f), hertz("Low Freq", 20.0f, 500.0f, 100.0f),
+                             decibels("Mid Gain", -18.0f, 18.0f, 0.0f), hertz("Mid Freq", 100.0f, 10000.0f, 1000.0f),
+                             decibels("High Gain", -18.0f, 18.0f, 0.0f), hertz("High Freq", 1000.0f, 20000.0f, 8000.0f) }, 1.0f, false },
 
             { "Compressor", { decibels("Threshold", -60.0f, 0.0f, -18.0f), ratio("Ratio", 4.0f),
                               millis("Attack", 0.1f, 100.0f, 10.0f), millis("Release", 5.0f, 2000.0f, 120.0f),

@@ -13,6 +13,7 @@
 //       ENVELOPE { curve="amp",   ... }
 //     MACROS                                      <- the FX macros' assignments (version 5)
 //       ASSIGN { macro, slot, target, depth }
+//     ANALYZER { inputTrace, peakHold }           <- the EQ page's analyzer switches (version 6)
 //
 // Both envelopes are EnvelopeIDs::envelopeType ("ENVELOPE"), so curveProp distinguishes them.
 // Never rename any of these once a preset has shipped - same rule as APVTS parameter IDs (§2).
@@ -27,6 +28,9 @@
 //   5      - Phase 7: adds MACROS. The FX parameters are in the APVTS and default to an empty FX
 //            section with every layer routed Dry, which is exactly how an older file sounded; a
 //            missing MACROS means no assignments. No branch again.
+//   6      - Phase 8: adds ANALYZER. The Output EQ parameters are in the APVTS and default to a
+//            flat EQ at 4 bands, which is bit-identical to no EQ - how an older file sounded; a
+//            missing ANALYZER means both switches on, their defaults. No branch again.
 //
 // Only the flat layout needs detecting explicitly, which absence of versionProp does. Reading a
 // version 2 file needs no branch of its own: the view preferences are read with defaults, and the
@@ -41,11 +45,14 @@ namespace PresetIDs
     static const juce::Identifier logScaleProp      { "logScale" };
     static const juce::Identifier editingPitchProp  { "editingPitch" };
     static const juce::Identifier pitchSnapProp     { "pitchSnap" };
+    static const juce::Identifier analyzerNodeType  { "ANALYZER" };
+    static const juce::Identifier inputTraceProp    { "inputTrace" };
+    static const juce::Identifier peakHoldProp      { "peakHold" };
     static const juce::String pitchCurveTag = "pitch";
     static const juce::String ampCurveTag   = "amp";
 
     // Bumped whenever the layout above changes shape.
-    static constexpr int currentVersion = 5;
+    static constexpr int currentVersion = 6;
 }
 
 namespace
@@ -91,6 +98,22 @@ namespace
 
     juce::String percentText(float value, int) { return juce::String(juce::roundToInt(value * 100.0f)) + "%"; }
     float percentFromText(const juce::String& text) { return juce::jlimit(0.0f, 1.0f, text.trim().getFloatValue() / 100.0f); }
+
+    // A logarithmic range - equal travel per octave - for the Output EQ's frequency and Q, as §0.5
+    // asks of frequency controls. The ends are exact: 0 is min and 1 is max.
+    juce::NormalisableRange<float> logRange(float min, float max)
+    {
+        return { min, max,
+                 [](float start, float end, float proportion)
+                 {
+                     return juce::jlimit(start, end, start * std::pow(end / start, proportion));
+                 },
+                 [](float start, float end, float value)
+                 {
+                     return juce::jlimit(0.0f, 1.0f, std::log(value / start) / std::log(end / start));
+                 },
+                 [](float start, float end, float value) { return juce::jlimit(start, end, value); } };
+    }
 }
 
 // Construct the processor, declare the bus layout, and initialise the APVTS.
@@ -196,6 +219,23 @@ DOOFAudioProcessor::DOOFAudioProcessor()
             cached.values[(size_t) k] = apvts.getRawParameterValue(ParamIDs::fxSlotParam(slot, k));
             jassert(cached.values[(size_t) k] != nullptr);
         }
+    }
+
+    eqOnParam    = apvts.getRawParameterValue(ParamIDs::eqOn);
+    eqBandsParam = apvts.getRawParameterValue(ParamIDs::eqBands);
+    jassert(eqOnParam != nullptr && eqBandsParam != nullptr);
+
+    for (int band = 0; band < OutputEQ::kMaxBands; ++band)
+    {
+        auto& cached = eqBandParams[(size_t) band];
+        cached.on    = apvts.getRawParameterValue(ParamIDs::eqBandOn(band));
+        cached.type  = apvts.getRawParameterValue(ParamIDs::eqBandType(band));
+        cached.freq  = apvts.getRawParameterValue(ParamIDs::eqBandFreq(band));
+        cached.gain  = apvts.getRawParameterValue(ParamIDs::eqBandGain(band));
+        cached.q     = apvts.getRawParameterValue(ParamIDs::eqBandQ(band));
+        cached.slope = apvts.getRawParameterValue(ParamIDs::eqBandSlope(band));
+        jassert(cached.on != nullptr && cached.type != nullptr && cached.freq != nullptr
+                 && cached.gain != nullptr && cached.q != nullptr && cached.slope != nullptr);
     }
 
     // Records the slots' types so prepareToPlay builds them; no module exists before a sample rate.
@@ -511,6 +551,94 @@ DOOFAudioProcessor::createParameterLayout()
                                                          name + " P" + juce::String(k + 1), typeParam, k));
     }
 
+    // Output EQ (Phase 8, §3.8). Appended after the FX for the same reason. Every band starts flat,
+    // which takes it out of the signal path, so a new patch and every earlier preset render
+    // bit-identically to no EQ at all.
+    layout.add(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID { ParamIDs::eqOn, 1 },
+        "Output EQ On",
+        true
+    ));
+
+    // Saved with the patch but kept out of automation lanes (user decision 2026-12-05): switching
+    // the band count is a choice about the patch, not a performance gesture.
+    layout.add(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID { ParamIDs::eqBands, 1 },
+        "Output EQ Bands",
+        OutputEQ::bandCountChoices(),
+        OutputEQ::kDefaultBandCountIndex,
+        juce::AudioParameterChoiceAttributes().withAutomatable(false)
+    ));
+
+    for (int band = 0; band < OutputEQ::kMaxBands; ++band)
+    {
+        const auto name = ParamIDs::eqBandName(band);
+        const auto defaults = OutputEQ::defaultBand(band);
+
+        layout.add(std::make_unique<juce::AudioParameterBool>(
+            juce::ParameterID { ParamIDs::eqBandOn(band), 1 },
+            name + " On",
+            true
+        ));
+
+        layout.add(std::make_unique<juce::AudioParameterChoice>(
+            juce::ParameterID { ParamIDs::eqBandType(band), 1 },
+            name + " Type",
+            OutputEQ::bandTypeChoices(),
+            (int) defaults.type
+        ));
+
+        layout.add(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID { ParamIDs::eqBandFreq(band), 1 },
+            name + " Freq",
+            logRange((float) OutputEQ::kMinFrequency, (float) OutputEQ::kMaxFrequency),
+            (float) defaults.frequency,
+            juce::AudioParameterFloatAttributes()
+                .withStringFromValueFunction([](float hz, int) { return OutputEQ::frequencyText(hz); })
+                .withValueFromStringFunction([](const juce::String& text)
+                {
+                    return juce::jlimit((float) OutputEQ::kMinFrequency, (float) OutputEQ::kMaxFrequency,
+                                        (float) OutputEQ::frequencyFromText(text));
+                })
+        ));
+
+        // No step: a stepped range would land 0 dB a rounding error away from 0, and only an exact
+        // 0 dB takes a band out of the signal path.
+        layout.add(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID { ParamIDs::eqBandGain(band), 1 },
+            name + " Gain",
+            juce::NormalisableRange<float>((float) -OutputEQ::kMaxGainDb, (float) OutputEQ::kMaxGainDb),
+            (float) defaults.gainDb,
+            juce::AudioParameterFloatAttributes()
+                .withStringFromValueFunction([](float db, int) { return OutputEQ::gainText(db); })
+                .withValueFromStringFunction([](const juce::String& text)
+                {
+                    return juce::jlimit((float) -OutputEQ::kMaxGainDb, (float) OutputEQ::kMaxGainDb,
+                                        text.trim().getFloatValue());
+                })
+        ));
+
+        layout.add(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID { ParamIDs::eqBandQ(band), 1 },
+            name + " Q",
+            logRange((float) OutputEQ::kMinQ, (float) OutputEQ::kMaxQ),
+            (float) defaults.q,
+            juce::AudioParameterFloatAttributes()
+                .withStringFromValueFunction([](float q, int) { return OutputEQ::qText(q); })
+                .withValueFromStringFunction([](const juce::String& text)
+                {
+                    return juce::jlimit((float) OutputEQ::kMinQ, (float) OutputEQ::kMaxQ, text.trim().getFloatValue());
+                })
+        ));
+
+        layout.add(std::make_unique<juce::AudioParameterChoice>(
+            juce::ParameterID { ParamIDs::eqBandSlope(band), 1 },
+            name + " Slope",
+            OutputEQ::slopeChoices(),
+            (int) defaults.slope
+        ));
+    }
+
     return layout;
 }
 
@@ -578,6 +706,13 @@ void DOOFAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
         types[(size_t) slot] = (int) slotParams[(size_t) slot].type->load();
     fx.setModuleTypes(types, (int) oversamplingParam->load(), true);
     setLatencySamples(fx.getLatencySamples());
+
+    // The Output EQ starts every band where its parameters say, with no glide or fade; it adds no
+    // latency. The tap's copy of the EQ input is sized to the chunks processBlock renders.
+    outputEQ.prepare(sampleRate);
+    analyzerTap.setSampleRate(sampleRate);
+    for (auto& channel : eqInputCopy)
+        channel.assign((size_t) fx.getMaxBlockSize(), 0.0f);
 }
 
 // Free any resources allocated in prepareToPlay.
@@ -670,6 +805,7 @@ void DOOFAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     }
 
     readFXParams();
+    readEQParams();
 
     // The master gain is loaded once for the whole block rather than per chunk or sub-range, so
     // splitting the loop can't change how often it is sampled.
@@ -691,6 +827,7 @@ void DOOFAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
         const int chunkEnd = juce::jmin(numSamples, chunkStart + chunkSize);
         const bool isLastChunk = (chunkEnd == numSamples);
         fx.clearBuses(chunkEnd - chunkStart);
+        int numChunkHits = 0;
 
         // Note-ons trigger; note-offs matter only to a Sub layer in sustain mode, which loops while
         // the key is held (Phase 6). Without sustain the amp envelope alone decides how long a kick
@@ -716,6 +853,10 @@ void DOOFAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
 
             renderLayers(rendered - chunkStart, eventPos - rendered);
             rendered = eventPos;
+
+            // Every note-on is a hit, for the analyzer's peak hold (§6 Phase 8).
+            if (msg.isNoteOn() && numChunkHits < kMaxChunkHits)
+                chunkHits[(size_t) numChunkHits++] = eventPos - chunkStart;
 
             // Note-ons go to both of every layer's voices, including Off ones and including whichever
             // voice the layer's type is not currently selecting. A layer switched on — or switched
@@ -744,10 +885,33 @@ void DOOFAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
         renderLayers(rendered - chunkStart, chunkEnd - rendered);
         rendered = chunkEnd;
 
-        // Step 3 — the FX section, then the output stage.
+        // Step 3 — the FX section, the Output EQ, then the output stage.
         const int chunkLength = chunkEnd - chunkStart;
-        fx.process(left + chunkStart, right + chunkStart, chunkLength, fxParams);
-        applyOutputStage(left + chunkStart, right + chunkStart, chunkLength, gain);
+        float* chunkLeft  = left + chunkStart;
+        float* chunkRight = right + chunkStart;
+        fx.process(chunkLeft, chunkRight, chunkLength, fxParams);
+
+        // The analyzer hears the EQ's input and output, before the master gain - so its levels are
+        // the mix's own - with each hit placed where its audio comes out of the FX, latency and all.
+        const bool tapping = analyzerTap.isActive();
+        if (tapping)
+        {
+            std::copy(chunkLeft,  chunkLeft  + chunkLength, eqInputCopy[0].data());
+            std::copy(chunkRight, chunkRight + chunkLength, eqInputCopy[1].data());
+        }
+
+        outputEQ.process(chunkLeft, chunkRight, chunkLength, eqParams);
+
+        if (tapping)
+        {
+            const int latency = fx.getLatencySamples();
+            for (int h = 0; h < numChunkHits; ++h)
+                chunkHits[(size_t) h] += latency;
+            analyzerTap.push(eqInputCopy[0].data(), eqInputCopy[1].data(), chunkLeft, chunkRight, chunkLength,
+                             chunkHits.data(), numChunkHits);
+        }
+
+        applyOutputStage(chunkLeft, chunkRight, chunkLength, gain);
     }
 }
 
@@ -781,6 +945,25 @@ void DOOFAudioProcessor::readFXParams()
                 fxParams.context.bpm = *bpm;
                 hostBpm.store(*bpm, std::memory_order_relaxed);
             }
+}
+
+void DOOFAudioProcessor::readEQParams()
+{
+    eqParams.on = eqOnParam->load() > 0.5f;
+    eqParams.bandCount = OutputEQ::bandCountFromIndex(juce::roundToInt(eqBandsParam->load()));
+
+    for (int band = 0; band < OutputEQ::kMaxBands; ++band)
+    {
+        const auto& cached = eqBandParams[(size_t) band];
+        auto& params = eqParams.bands[(size_t) band];
+
+        params.on        = cached.on->load() > 0.5f;
+        params.type      = (OutputEQ::BandType) juce::jlimit(0, OutputEQ::kNumBandTypes - 1, juce::roundToInt(cached.type->load()));
+        params.frequency = (double) cached.freq->load();
+        params.gainDb    = (double) cached.gain->load();
+        params.q         = (double) cached.q->load();
+        params.slope     = (OutputEQ::Slope) juce::jlimit(0, OutputEQ::kNumSlopes - 1, juce::roundToInt(cached.slope->load()));
+    }
 }
 
 // Pushes one layer's click parameters into its ClickVoice and answers which voice the layer is
@@ -949,6 +1132,11 @@ void DOOFAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
 
     root.addChild(macroAssignments.getState(), -1, nullptr);
 
+    juce::ValueTree analyzerNode { PresetIDs::analyzerNodeType };
+    analyzerNode.setProperty(PresetIDs::inputTraceProp, analyzerViewPrefs.inputTrace, nullptr);
+    analyzerNode.setProperty(PresetIDs::peakHoldProp,   analyzerViewPrefs.peakHold,   nullptr);
+    root.addChild(analyzerNode, -1, nullptr);
+
     std::unique_ptr<juce::XmlElement> xml(root.createXml());
     copyXmlToBinary(*xml, destData);
 }
@@ -1017,6 +1205,13 @@ void DOOFAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
     // A file older than version 5 has no MACROS, which reads as an invalid tree and clears every
     // assignment - correct, since it had none.
     macroAssignments.setState(root.getChildWithName(MacroAssignments::stateType));
+
+    // A file older than version 6 has no ANALYZER; reading properties off the invalid tree gives
+    // the defaults, which is what it meant. The flat Phase 3 layout lands here too.
+    const auto analyzerNode = root.getChildWithName(PresetIDs::analyzerNodeType);
+    const AnalyzerViewPrefs analyzerFallback;
+    analyzerViewPrefs.inputTrace = analyzerNode.getProperty(PresetIDs::inputTraceProp, analyzerFallback.inputTrace);
+    analyzerViewPrefs.peakHold   = analyzerNode.getProperty(PresetIDs::peakHoldProp,   analyzerFallback.peakHold);
 
     // A loaded preset is not a user edit to undo back from, and the re-seeding above would
     // otherwise leave its own transactions sitting at the top of the history.

@@ -10,6 +10,8 @@
 #include "PitchSnap.h"
 #include "FXEngine.h"
 #include "FXPage.h"
+#include "Analyzer.h"
+#include "OutputEQ.h"
 
 #include <juce_dsp/juce_dsp.h> // FFT for Phase5VerifyTest (c)
 
@@ -144,7 +146,7 @@ private:
 
     void testAllExpectedParametersExist()
     {
-        beginTest("(a) All 242 expected parameter IDs exist, and nothing extra");
+        beginTest("(a) All 292 expected parameter IDs exist, and nothing extra");
 
         DOOFAudioProcessor processor;
 
@@ -194,8 +196,16 @@ private:
             }
         }
 
-        expectEquals(expected.size(), 242,
-                     "3 globals + 5 layers x (4 mixer + 3 click + 6 sub + 1 route) + 7 FX globals + 18 slots x 9");
+        // Phase 8: the Output EQ - its On switch, the band count, and eight bands of six controls.
+        expected.add("eq.on");
+        expected.add("eq.bands");
+        for (int band = 1; band <= 8; ++band)
+            for (const auto* suffix : { ".on", ".type", ".freq", ".gain", ".q", ".slope" })
+                expected.add("eq.band" + juce::String(band) + suffix);
+
+        expectEquals(expected.size(), 292,
+                     "3 globals + 5 layers x (4 mixer + 3 click + 6 sub + 1 route) + 7 FX globals + 18 slots x 9"
+                     " + 2 EQ globals + 8 bands x 6");
 
         for (const auto& id : expected)
             expect(processor.apvts.getParameter(id) != nullptr,
@@ -5511,6 +5521,402 @@ private:
 };
 
 static Phase7VerifyTest phase7VerifyTest;
+
+// ── Phase 8: the Output EQ and the analyzer, through the real processor ──────
+
+namespace Phase8Fixtures
+{
+    using namespace Phase7Fixtures;
+
+    // A band by real values: type, frequency in Hz, gain in dB, Q.
+    inline void setBand(DOOFAudioProcessor& p, int band, OutputEQ::BandType type, float hz, float gainDb, float q = 1.0f)
+    {
+        set(p, ParamIDs::eqBandType(band), (float) (int) type);
+        set(p, ParamIDs::eqBandFreq(band), hz);
+        set(p, ParamIDs::eqBandGain(band), gainDb);
+        set(p, ParamIDs::eqBandQ(band), q);
+    }
+
+    inline void setBandCount(DOOFAudioProcessor& p, int count)
+    {
+        set(p, ParamIDs::eqBands, (float) OutputEQ::bandCountChoices().indexOf(juce::String(count)));
+    }
+
+    // What the analyzer tap carried during a render.
+    struct TapRender
+    {
+        std::vector<float> inL, inR, outL, outR;
+        std::vector<std::int64_t> hits;
+    };
+
+    // Renders like Phase7Fixtures::render with the tap switched on, reading it after every block as
+    // the EQ page would. Notes at the given absolute positions; blocks of `block`, prepared at
+    // `prepared` (smaller, to force chunking).
+    inline TapRender renderTapped(DOOFAudioProcessor& p, int totalSamples, const std::vector<int>& notes,
+                                  int block = kBlock, int prepared = kBlock, Render* output = nullptr)
+    {
+        p.prepareToPlay(kSr, prepared);
+        auto& tap = p.getAnalyzerTap();
+        tap.setActive(true);
+
+        TapRender carried;
+        std::vector<float> scratch[AnalyzerTap::kNumChannels];
+        float* destinations[AnalyzerTap::kNumChannels];
+        for (int c = 0; c < AnalyzerTap::kNumChannels; ++c)
+        {
+            scratch[c].resize((size_t) AnalyzerTap::kCapacity);
+            destinations[c] = scratch[c].data();
+        }
+
+        for (int start = 0; start < totalSamples; start += block)
+        {
+            const int n = juce::jmin(block, totalSamples - start);
+            juce::AudioBuffer<float> buffer(2, n);
+            juce::MidiBuffer midi;
+            for (const int note : notes)
+                if (note >= start && note < start + n)
+                    midi.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8) 100), note - start);
+            p.processBlock(buffer, midi);
+
+            if (output != nullptr)
+            {
+                output->left.insert(output->left.end(), buffer.getReadPointer(0), buffer.getReadPointer(0) + n);
+                output->right.insert(output->right.end(), buffer.getReadPointer(1), buffer.getReadPointer(1) + n);
+            }
+
+            const int count = tap.read(destinations, AnalyzerTap::kCapacity);
+            carried.inL.insert(carried.inL.end(), scratch[0].begin(), scratch[0].begin() + count);
+            carried.inR.insert(carried.inR.end(), scratch[1].begin(), scratch[1].begin() + count);
+            carried.outL.insert(carried.outL.end(), scratch[2].begin(), scratch[2].begin() + count);
+            carried.outR.insert(carried.outR.end(), scratch[3].begin(), scratch[3].begin() + count);
+
+            std::int64_t hit = 0;
+            while (tap.popHit(hit))
+                carried.hits.push_back(hit);
+        }
+
+        tap.setActive(false);
+        return carried;
+    }
+}
+
+// Phase8ProcessorTest — the Output EQ and the analyzer tap as the processor runs them: the
+// parameters, bit-identity when flat, the response, the band count, and what the tap carries.
+class Phase8ProcessorTest : public juce::UnitTest
+{
+public:
+    Phase8ProcessorTest() : juce::UnitTest("Phase8Processor") {}
+
+    void runTest() override
+    {
+        using namespace Phase8Fixtures;
+        using OutputEQ::BandType;
+
+        beginTest("(a) The Output EQ's parameters: every band's starting point, the ranges, the text, and the band count kept out of automation");
+        {
+            DOOFAudioProcessor p;
+            expectEquals(raw(p, ParamIDs::eqOn), 1.0f);
+            expectEquals(juce::roundToInt(raw(p, ParamIDs::eqBands)), 1, "A new patch starts at 4 bands");
+
+            for (int band = 0; band < OutputEQ::kMaxBands; ++band)
+            {
+                const auto defaults = OutputEQ::defaultBand(band);
+                expectEquals(raw(p, ParamIDs::eqBandOn(band)), 1.0f);
+                expectEquals(juce::roundToInt(raw(p, ParamIDs::eqBandType(band))), (int) defaults.type);
+                expectWithinAbsoluteError(raw(p, ParamIDs::eqBandFreq(band)), (float) defaults.frequency, 1.0e-3f);
+                expect(juce::exactlyEqual(raw(p, ParamIDs::eqBandGain(band)), 0.0f), "Every band starts at exactly 0 dB");
+                expectWithinAbsoluteError(raw(p, ParamIDs::eqBandQ(band)), (float) defaults.q, 1.0e-6f);
+                expectEquals(juce::roundToInt(raw(p, ParamIDs::eqBandSlope(band))), (int) OutputEQ::Slope::db24);
+            }
+
+            const auto* bands = p.apvts.getParameter(ParamIDs::eqBands);
+            expect(! bands->isAutomatable(), "The band count is saved with the patch but not automatable");
+            expect(p.apvts.getParameter(ParamIDs::eqBandFreq(0))->isAutomatable());
+            expect(p.apvts.getParameter(ParamIDs::eqOn)->isAutomatable());
+
+            auto* freq = p.apvts.getParameter(ParamIDs::eqBandFreq(2));
+            expectEquals(freq->getName(100), juce::String("Output EQ Band 3 Freq"));
+            expectEquals(freq->getCurrentValueAsText(), juce::String("8.00 kHz"));
+            expectWithinAbsoluteError(freq->convertFrom0to1(0.0f), 20.0f, 1.0e-3f);
+            expectWithinAbsoluteError(freq->convertFrom0to1(1.0f), 20000.0f, 0.5f);
+            expectWithinAbsoluteError(freq->convertFrom0to1(0.5f), std::sqrt(20.0f * 20000.0f), 0.05f,
+                                      "Equal travel per octave: halfway is the geometric middle");
+            expectWithinAbsoluteError(freq->convertFrom0to1(freq->getValueForText("2.5 kHz")), 2500.0f, 0.1f);
+
+            auto* gain = p.apvts.getParameter(ParamIDs::eqBandGain(0));
+            expectEquals(gain->getCurrentValueAsText(), juce::String("0.0 dB"));
+            expectWithinAbsoluteError(gain->convertFrom0to1(gain->getValueForText("-4.5 dB")), -4.5f, 1.0e-4f);
+            expectWithinAbsoluteError(gain->convertFrom0to1(0.0f), -18.0f, 1.0e-6f);
+            expectWithinAbsoluteError(gain->convertFrom0to1(1.0f), 18.0f, 1.0e-6f);
+
+            auto* q = p.apvts.getParameter(ParamIDs::eqBandQ(1));
+            expectEquals(q->getCurrentValueAsText(), juce::String("1.00"));
+            expectWithinAbsoluteError(q->convertFrom0to1(0.0f), 0.1f, 1.0e-6f);
+            expectWithinAbsoluteError(q->convertFrom0to1(1.0f), 18.0f, 1.0e-3f);
+
+            expect(p.apvts.getParameter(ParamIDs::eqBandType(0))->getAllValueStrings() == OutputEQ::bandTypeChoices());
+            expect(p.apvts.getParameter(ParamIDs::eqBandSlope(0))->getAllValueStrings() == OutputEQ::slopeChoices());
+            expectEquals(FX::moduleTypeChoices()[(int) FX::ModuleType::eq], juce::String("3-Band EQ"),
+                         "The FX module is shown as the 3-Band EQ, beside the Output EQ");
+        }
+
+        beginTest("(b) A new patch's Output EQ changes nothing, bit for bit; a band returned to 0 dB is out of the path again once it fades");
+        {
+            DOOFAudioProcessor flat, off;
+            set(off, ParamIDs::eqOn, 0.0f);
+            const auto withEQ = render(flat, 0.5);
+            const auto withoutEQ = render(off, 0.5);
+            expect(identical(withoutEQ.left, withEQ.left) && identical(withoutEQ.right, withEQ.right),
+                   "A flat Output EQ is no Output EQ");
+            expect(! flat.getOutputEQ().isActive(), "...and it isn't running at all");
+
+            // Raised, then returned to 0 dB at block 20: after the 10 ms fade the tap's output is
+            // its input, sample for sample.
+            DOOFAudioProcessor p;
+            steadyTone(p, 0, 200.0);
+            setBand(p, 1, BandType::bell, 200.0f, 6.0f);
+            const int total = 40 * kBlock;
+            p.prepareToPlay(kSr, kBlock);
+            auto& tap = p.getAnalyzerTap();
+            tap.setActive(true);
+            std::vector<float> channels[AnalyzerTap::kNumChannels];
+            float* destinations[AnalyzerTap::kNumChannels];
+            for (int c = 0; c < AnalyzerTap::kNumChannels; ++c)
+            {
+                channels[c].resize((size_t) total);
+                destinations[c] = channels[c].data();
+            }
+            for (int block = 0; block < 40; ++block)
+            {
+                if (block == 20)
+                    set(p, ParamIDs::eqBandGain(1), 0.0f);
+                juce::AudioBuffer<float> buffer(2, kBlock);
+                juce::MidiBuffer midi;
+                if (block == 0)
+                    midi.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8) 100), 0);
+                p.processBlock(buffer, midi);
+            }
+            expectEquals(tap.read(destinations, total), total);
+            tap.setActive(false);
+
+            const auto from = (size_t) (20 * kBlock + juce::roundToInt(OutputEQ::Engine::kFadeSeconds * kSr) + 1);
+            bool same = true, differedBefore = false;
+            for (size_t i = 0; i < (size_t) total; ++i)
+            {
+                const bool equal = juce::exactlyEqual(channels[0][i], channels[2][i]) && juce::exactlyEqual(channels[1][i], channels[3][i]);
+                if (i >= from)
+                    same = same && equal;
+                else if (! equal)
+                    differedBefore = true;
+            }
+            expect(differedBefore, "the band was boosting before");
+            expect(same, "after its fade, a band at 0 dB leaves the signal untouched");
+            expect(! p.getOutputEQ().isActive());
+        }
+
+        beginTest("(c) A +6 dB bell at 200 Hz measures +6 dB at 200 Hz through the processor, on both channels");
+        {
+            DOOFAudioProcessor flat, boosted;
+            steadyTone(flat, 0, 200.0);
+            steadyTone(boosted, 0, 200.0);
+            setBand(boosted, 1, BandType::bell, 200.0f, 6.0f);
+
+            const auto reference = render(flat, 0.5);
+            const auto out = render(boosted, 0.5);
+            for (const auto* channels : { &out.left, &out.right })
+            {
+                const auto& flatChannel = channels == &out.left ? reference.left : reference.right;
+                const double gainDb = toDb(amplitudeAt(*channels, 200.0, 0.2, 0.45) / amplitudeAt(flatChannel, 200.0, 0.2, 0.45));
+                expectWithinAbsoluteError(gainDb, 6.0, 0.1);
+            }
+        }
+
+        beginTest("(d) The band count decides which bands play: band 5 is silent at 4 bands and plays at 8; band 4 is silent at 3");
+        {
+            DOOFAudioProcessor flat;
+            steadyTone(flat, 0, 200.0);
+            const auto reference = render(flat, 0.5);
+
+            DOOFAudioProcessor p;
+            steadyTone(p, 0, 200.0);
+            setBand(p, 4, BandType::bell, 200.0f, 12.0f);
+            expect(identical(reference.left, render(p, 0.5).left), "band 5 at 4 bands");
+
+            setBandCount(p, 8);
+            const double gainDb = toDb(amplitudeAt(render(p, 0.5).left, 200.0, 0.2, 0.45) / amplitudeAt(reference.left, 200.0, 0.2, 0.45));
+            expectWithinAbsoluteError(gainDb, 12.0, 0.1, "band 5 at 8 bands");
+
+            DOOFAudioProcessor three;
+            steadyTone(three, 0, 200.0);
+            setBand(three, 3, BandType::bell, 200.0f, 12.0f);
+            setBandCount(three, 3);
+            expect(identical(reference.left, render(three, 0.5).left), "band 4 at 3 bands");
+        }
+
+        beginTest("(e) The analyzer tap: nothing while inactive; active, the EQ's input and output and each note-on at its own sample, chunked or not");
+        {
+            DOOFAudioProcessor p;
+            render(p, 0.2);
+            expectEquals(p.getAnalyzerTap().getNumReady(), 0, "the tap is off until the EQ page shows");
+
+            // A host block bigger than announced: chunks of 128 inside blocks of 1000.
+            DOOFAudioProcessor q;
+            steadyTone(q, 0, 200.0);
+            setBand(q, 1, BandType::bell, 200.0f, 6.0f);
+            const auto carried = renderTapped(q, 6000, { 700, 2131 }, 1000, 128);
+            expectEquals((int) carried.outL.size(), 6000, "every sample reaches the tap");
+            expect(carried.hits == std::vector<std::int64_t> { 700, 2131 }, "hits at their own samples");
+
+            // Input is what entered the EQ: the same as the output of a flat EQ.
+            DOOFAudioProcessor unboosted;
+            steadyTone(unboosted, 0, 200.0);
+            const auto flatCarried = renderTapped(unboosted, 6000, { 700, 2131 }, 1000, 128);
+            expect(identical(flatCarried.outL, carried.inL) && identical(flatCarried.outR, carried.inR),
+                   "the input channels are the EQ's input");
+            expect(identical(flatCarried.inL, flatCarried.outL), "with a flat EQ the two are the same");
+            expectGreaterThan(worstDifference(carried.inL, carried.outL), 0.01f, "with a boost they differ");
+        }
+
+        beginTest("(f) A hit is placed where its audio leaves the FX: the FX latency is added");
+        {
+            DOOFAudioProcessor p;
+            p.setFXSlotModule(kMaster1, FX::ModuleType::clip);   // oversampled at the default 2x
+            p.prepareToPlay(kSr, kBlock);
+            const int latency = p.getLatencySamples();
+            expectGreaterThan(latency, 0);
+
+            const auto carried = renderTapped(p, 4 * kBlock, { 100, 1500 });
+            expect(carried.hits == std::vector<std::int64_t> { 100 + latency, 1500 + latency },
+                   "hits at " + juce::String(carried.hits.empty() ? -1 : carried.hits[0]) + ", latency " + juce::String(latency));
+        }
+
+        beginTest("(g) The analyzer, fed by the processor, shows the boost: the output trace 6 dB above the input at 200 Hz, and a peak hold for the hit");
+        {
+            DOOFAudioProcessor p;
+            steadyTone(p, 0, 200.0);
+            setBand(p, 1, BandType::bell, 200.0f, 6.0f);
+
+            auto& tap = p.getAnalyzerTap();
+            tap.setActive(true);
+            Analyzer analyzer(tap);
+            analyzer.restart();
+            render(p, 0.6, kBlock, [&](int) { analyzer.update(0.0); });
+            analyzer.update(0.0);
+            tap.setActive(false);
+
+            const std::vector<double> at200 { 200.0 };
+            float input = 0.0f, output = 0.0f, held = 0.0f;
+            analyzer.buildCurve(Analyzer::Trace::input, at200.data(), 1, &input);
+            analyzer.buildCurve(Analyzer::Trace::output, at200.data(), 1, &output);
+            analyzer.buildCurve(Analyzer::Trace::peakHold, at200.data(), 1, &held);
+            logMessage("  at 200 Hz: input " + juce::String(input, 2) + " dB, output " + juce::String(output, 2)
+                       + " dB, peak hold " + juce::String(held, 2) + " dB");
+            expectWithinAbsoluteError(output - input, 6.0f, 0.3f);
+            expectWithinAbsoluteError(held, output, 0.3f);
+        }
+    }
+};
+
+static Phase8ProcessorTest phase8ProcessorTest;
+
+// Phase8StateTest — state version 6: the Output EQ and the analyzer's switches survive a save and
+// reload exactly, and an older preset loads with a flat EQ and both switches on.
+class Phase8StateTest : public juce::UnitTest
+{
+public:
+    Phase8StateTest() : juce::UnitTest("Phase8State") {}
+
+    void runTest() override
+    {
+        using namespace Phase8Fixtures;
+        using OutputEQ::BandType;
+
+        auto configure = [](DOOFAudioProcessor& p)
+        {
+            steadyTone(p, 0, 200.0);
+            setBandCount(p, 8);
+            setBand(p, 0, BandType::lowShelf, 80.0f, 4.0f, 0.9f);
+            setBand(p, 2, BandType::lowCut, 30.0f, 0.0f, 0.71f);
+            set(p, ParamIDs::eqBandSlope(2), (float) (int) OutputEQ::Slope::db48);
+            setBand(p, 4, BandType::bell, 200.0f, -5.0f, 2.0f);
+            setBand(p, 7, BandType::notch, 3000.0f, 0.0f, 4.0f);
+            set(p, ParamIDs::eqBandOn(5), 0.0f);
+            p.getAnalyzerViewPrefs().inputTrace = false;
+            p.getAnalyzerViewPrefs().peakHold = false;
+        };
+
+        beginTest("(a) Round trip: every Output EQ setting and both analyzer switches restore, and the render null-matches");
+        {
+            DOOFAudioProcessor p;
+            configure(p);
+            const auto before = render(p, 0.5);
+
+            juce::MemoryBlock saved;
+            p.getStateInformation(saved);
+            auto xml = juce::AudioProcessor::getXmlFromBinary(saved.getData(), (int) saved.getSize());
+            expectEquals((int) juce::ValueTree::fromXml(*xml).getProperty("version"), 6);
+
+            // Change everything, then load.
+            setBandCount(p, 3);
+            setBand(p, 4, BandType::highShelf, 5000.0f, 9.0f);
+            set(p, ParamIDs::eqBandSlope(2), 0.0f);
+            set(p, ParamIDs::eqBandOn(5), 1.0f);
+            p.getAnalyzerViewPrefs() = {};
+
+            p.setStateInformation(saved.getData(), (int) saved.getSize());
+            expectEquals(juce::roundToInt(raw(p, ParamIDs::eqBands)), 2);
+            expectEquals(juce::roundToInt(raw(p, ParamIDs::eqBandType(4))), (int) BandType::bell);
+            expectWithinAbsoluteError(raw(p, ParamIDs::eqBandGain(4)), -5.0f, 1.0e-4f);
+            expectEquals(juce::roundToInt(raw(p, ParamIDs::eqBandSlope(2))), (int) OutputEQ::Slope::db48);
+            expectEquals(raw(p, ParamIDs::eqBandOn(5)), 0.0f);
+            expect(! p.getAnalyzerViewPrefs().inputTrace && ! p.getAnalyzerViewPrefs().peakHold);
+
+            const auto after = render(p, 0.5);
+            expect(identical(before.left, after.left) && identical(before.right, after.right), "Reloaded render differs");
+        }
+
+        beginTest("(b) A version 5 preset loads with a flat Output EQ at 4 bands, every band at its default, and both analyzer switches on");
+        {
+            DOOFAudioProcessor pristine;
+            steadyTone(pristine, 0, 200.0);
+            const auto expected = render(pristine, 0.4);
+
+            juce::MemoryBlock blob;
+            pristine.getStateInformation(blob);
+            auto xml = juce::AudioProcessor::getXmlFromBinary(blob.getData(), (int) blob.getSize());
+            auto tree = juce::ValueTree::fromXml(*xml);
+
+            // What Phase 7 wrote: version 5, no ANALYZER, and no Output EQ parameters at all.
+            tree.setProperty("version", 5, nullptr);
+            tree.removeChild(tree.getChildWithName("ANALYZER"), nullptr);
+            auto params = tree.getChildWithName(pristine.apvts.state.getType());
+            for (int i = params.getNumChildren(); --i >= 0;)
+                if (params.getChild(i).getProperty("id").toString().startsWith("eq."))
+                    params.removeChild(i, nullptr);
+            juce::MemoryBlock old;
+            juce::AudioProcessor::copyXmlToBinary(*tree.createXml(), old);
+
+            DOOFAudioProcessor p;
+            configure(p);
+            p.setStateInformation(old.getData(), (int) old.getSize());
+
+            expectEquals(juce::roundToInt(raw(p, ParamIDs::eqBands)), OutputEQ::kDefaultBandCountIndex);
+            for (int band = 0; band < OutputEQ::kMaxBands; ++band)
+            {
+                const auto defaults = OutputEQ::defaultBand(band);
+                expectEquals(juce::roundToInt(raw(p, ParamIDs::eqBandType(band))), (int) defaults.type);
+                expect(juce::exactlyEqual(raw(p, ParamIDs::eqBandGain(band)), 0.0f));
+                expectEquals(raw(p, ParamIDs::eqBandOn(band)), 1.0f);
+            }
+            expect(p.getAnalyzerViewPrefs().inputTrace && p.getAnalyzerViewPrefs().peakHold);
+
+            const auto loaded = render(p, 0.4);
+            expect(identical(expected.left, loaded.left), "Sounds exactly as Phase 7 did");
+        }
+    }
+};
+
+static Phase8StateTest phase8StateTest;
 
 // ── Test runner entry point ────────────────────────────────────────────────────
 

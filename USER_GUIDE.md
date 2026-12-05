@@ -277,7 +277,7 @@ With every slot empty and every layer on Dry, DOOF sounds exactly as it did befo
 | **Bit Crusher** | Lower bit depth and sample rate, for digital grit. | Bits (1–16), Rate, Output |
 | **Ring Mod** | Multiplies the sound by a tone, for metallic, clangy textures. Spread detunes the right channel for width. | Frequency, Spread, Shape (sine → square), Output |
 | **Filter** | Low pass, high pass, band pass or notch, at 12 or 24 dB per octave. | Mode, Cutoff, Resonance, Slope |
-| **EQ** | Three bands: a low shelf, a mid bell and a high shelf. | Low/Mid/High Gain and Freq |
+| **3-Band EQ** | Three bands: a low shelf, a mid bell and a high shelf. (Not the Output EQ, which has its own EQ page.) | Low/Mid/High Gain and Freq |
 | **Compressor** | A full compressor. | Threshold, Ratio, Attack, Release, Knee, Makeup |
 | **Dual Comp** | Two compressors in one slot: a fast **Peak** stage that catches the transient, feeding a slower **Glue** stage. Speed sets both stages' timing together. | Peak Thresh/Ratio, Glue Thresh/Ratio, Speed, Makeup |
 | **Delay** | Stereo delay with filtered repeats. Ping-Pong bounces the repeats left and right. Turn **Sync** on to set the time as a note value of the DAW's tempo (Division) instead of in ms. | Time, Feedback, Tone, Ping-Pong, Sync, Division |

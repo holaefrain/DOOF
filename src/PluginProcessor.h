@@ -6,8 +6,12 @@
 #include "LayerViewPrefs.h"
 #include "FXEngine.h"
 #include "MacroAssignments.h"
+#include "OutputEQ.h"
+#include "AnalyzerTap.h"
+#include "AnalyzerViewPrefs.h"
 #include <array>
 #include <memory>
+#include <vector>
 
 // DOOFAudioProcessor — the audio engine and plugin host.
 // Owns the signal path and satisfies the JUCE AudioProcessor contract so the
@@ -15,9 +19,10 @@
 // serialisation live here or in classes it owns.  The editor is a separate
 // object that attaches and detaches independently.
 //
-// Signal path (Phase 7, §7.1):
+// Signal path (Phase 8, §7.1, §7.2):
 //   MIDI → five layers (mono) → each summed into its route's bus (Dry / Insert A / Insert B / both)
 //        → FXEngine: inserts (stereo from here on), route alignment, Master FX
+//        → Output EQ (its input and output copied to the analyzer tap while the EQ page shows)
 //        → master gain → DC blocker → out
 class DOOFAudioProcessor : public juce::AudioProcessor,
                            private juce::Timer
@@ -118,6 +123,19 @@ public:
     // macro assignments (user decision 2026-11-17: settings and assignments travel with the module).
     void swapFXSlots(int slotA, int slotB);
 
+    // ── Output EQ and analyzer (Phase 8) ─────────────────────────────────────
+
+    // The Output EQ as the audio thread runs it, for tests (which bands are in the signal path).
+    const OutputEQ::Engine& getOutputEQ() const { return outputEQ; }
+
+    // What the EQ page's analyzer reads: the Output EQ's input and output and every hit, carried
+    // off the audio thread. The page switches it on while it shows; it costs nothing otherwise.
+    AnalyzerTap& getAnalyzerTap() { return analyzerTap; }
+
+    // The analyzer's two switches, saved with the patch. The EQ page writes straight through.
+    AnalyzerViewPrefs&       getAnalyzerViewPrefs()       { return analyzerViewPrefs; }
+    const AnalyzerViewPrefs& getAnalyzerViewPrefs() const { return analyzerViewPrefs; }
+
 private:
     // Builds the parameter layout passed to the APVTS constructor.
     // Parameter IDs follow the stable namespaced format defined in §2 of project-reference.md.
@@ -142,6 +160,9 @@ private:
 
     // Reads every FX parameter for this block into fxParams. Audio thread: atomics only.
     void readFXParams();
+
+    // Likewise for the Output EQ, into eqParams.
+    void readEQParams();
 
     // The FX poll (updateFXModules).
     void timerCallback() override;
@@ -244,6 +265,34 @@ private:
     FXEngine fx;
     MacroAssignments macroAssignments;
     FX::EngineParams fxParams;
+
+    // Phase 8's Output EQ parameters, cached for the same reason.
+    struct EQBandParamPointers
+    {
+        std::atomic<float>* on    = nullptr;
+        std::atomic<float>* type  = nullptr;
+        std::atomic<float>* freq  = nullptr;
+        std::atomic<float>* gain  = nullptr;
+        std::atomic<float>* q     = nullptr;
+        std::atomic<float>* slope = nullptr;
+    };
+    std::array<EQBandParamPointers, OutputEQ::kMaxBands> eqBandParams;
+    std::atomic<float>* eqOnParam    = nullptr;
+    std::atomic<float>* eqBandsParam = nullptr;
+
+    // The Output EQ and this block's parameters for it, members for the same reason as fxParams.
+    OutputEQ::Engine outputEQ;
+    OutputEQ::Params eqParams;
+
+    // The analyzer's side of the signal path. eqInputCopy holds a chunk of the Output EQ's input
+    // while the tap is active, since the EQ filters in place; sized in prepareToPlay. chunkHits
+    // collects a chunk's note-ons, as offsets into it; a chunk with more than kMaxChunkHits keeps
+    // the first ones, which only the analyzer's peak hold would ever notice.
+    AnalyzerTap analyzerTap;
+    AnalyzerViewPrefs analyzerViewPrefs;
+    std::array<std::vector<float>, 2> eqInputCopy;
+    static constexpr int kMaxChunkHits = 32;
+    std::array<int, kMaxChunkHits> chunkHits {};
 
     // Kept current by updateFXModules, read by getTailLengthSeconds from any thread.
     std::atomic<double> fxTailSeconds { 0.0 };

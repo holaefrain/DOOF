@@ -163,4 +163,24 @@ namespace ParamIDs
     {
         return FX::channelName(FX::channelOf(slot)) + " " + juce::String(FX::slotInChannel(slot) + 1);
     }
+
+    // ── Output EQ (Phase 8, §3.8, §7.2) ──────────────────────────────────────
+
+    // The EQ's On switch, and how many bands are in use: a choice of OutputEQ::bandCountChoices(),
+    // saved with the patch but not offered for automation (user decision 2026-12-05).
+    static const juce::String eqOn    = "eq.on";
+    static const juce::String eqBands = "eq.bands";
+
+    // A band's parameters: "eq.band1.on", ".type", ".freq", ".gain", ".q", ".slope". band is
+    // zero-based; the ID and the name use the one-based number the EQ page shows.
+    inline juce::String eqBandPrefix (int band) { return "eq.band" + juce::String(band + 1); }
+    inline juce::String eqBandOn     (int band) { return eqBandPrefix(band) + ".on"; }
+    inline juce::String eqBandType   (int band) { return eqBandPrefix(band) + ".type"; }
+    inline juce::String eqBandFreq   (int band) { return eqBandPrefix(band) + ".freq"; }
+    inline juce::String eqBandGain   (int band) { return eqBandPrefix(band) + ".gain"; }
+    inline juce::String eqBandQ      (int band) { return eqBandPrefix(band) + ".q"; }
+    inline juce::String eqBandSlope  (int band) { return eqBandPrefix(band) + ".slope"; }
+
+    // Host-facing names: "Output EQ Band 3 Freq".
+    inline juce::String eqBandName (int band) { return "Output EQ Band " + juce::String(band + 1); }
 }

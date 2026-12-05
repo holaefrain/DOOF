@@ -189,7 +189,7 @@ public:
         {
             // Spelled out: these are stored choice indices, and the list can never grow or reorder.
             const juce::StringArray expected { "None", "Clip", "Tube", "Wave", "Tape", "Drive", "Bit Crusher",
-                                               "Ring Mod", "Filter", "EQ", "Compressor", "Dual Comp", "Delay", "Reverb" };
+                                               "Ring Mod", "Filter", "3-Band EQ", "Compressor", "Dual Comp", "Delay", "Reverb" };
             expect(FX::moduleTypeChoices() == expected, "Module list: " + FX::moduleTypeChoices().joinIntoString(", "));
             expectEquals(FX::kNumModuleTypes, 14);
 
