@@ -28,7 +28,7 @@ Each session gets an entry. Reference this alongside `project-reference.md` to u
 | 5 | Click layers | Complete | ✅ |
 | 6 | Sub tuning + phase tools | Complete | ✅ |
 | 7 | FX suite + routing matrix | Complete | ✅ |
-| 8 | EQ + spectral analyzer | Design questions in progress | — |
+| 8 | EQ + spectral analyzer | Design settled; build not started | — |
 | 9 | Master limiter + output | Not started | — |
 | 10 | Triggering | Not started | — |
 | 11 | Preset bank, export/drag-out | Not started | — |
@@ -62,6 +62,32 @@ Decisions made *during build* that supplement or override `project-reference.md 
   - Module objects are created on the message thread when a slot's type changes and handed to the audio thread lock-free, so an empty slot costs no memory (a 2 s delay line in all 18 slots would be ~55 MB at 192 kHz). A type change crossfades through the dry signal over 10 ms.
   - Master gain (`sub.gain`) is applied after the Master FX, then the DC blocker, which moves to the very end of the chain so distortion-generated DC is removed too. With every slot empty and every layer Dry the output is bit-identical to Phase 6.
   - Macros offset their targets: effective = base + depth x macro, clamped, with depth in -100%..+100% (§7.1's range + polarity in one value). Assignments are structured state saved with the preset (state version 5), not APVTS parameters.
+- **2026-12-05 — Phase 8 design decisions, round 1 (user's choices; closes §8's "Analyzer FFT size/overlap/window; EQ band types and ranges"):**
+  - **Placement:** after the Master channel, on the stereo signal, before the master gain and DC blocker; the Phase 9 limiter will follow it. Pre-distortion EQ stays available through the EQ module in an insert slot.
+  - **Band types:** every band picks from one shared, append-only list: Bell, Low Shelf, High Shelf, Low Cut, High Cut, Notch. Defaults Low Shelf / Bell / Bell / High Shelf.
+  - **Controls and ranges:** per band On, Frequency 20 Hz–20 kHz (every band full range), Gain ±18 dB, Q 0.1–18 (on a shelf Q shapes the corner, 0.71 = no bump; gain unused on cuts and notches); plus one EQ On switch. Defaults 60 Hz / 250 Hz / 2.5 kHz / 8 kHz at 0 dB, so a new patch and every earlier preset render bit-identically.
+  - **Analog-matched ("decramped") bells and shelves**, not plain bilinear biquads, so the top octave follows the analog curve. Minimum-phase, zero latency; no linear-phase mode.
+  - **Analyzer traces:** the EQ's output (filled) and its input (faint line, can be hidden).
+  - **Kick-friendly display:** a live trace that falls off smoothly, plus a per-hit peak-hold line that clears at each new hit (on by default, switchable).
+  - **Resolution:** FFT 8192 at 44.1/48 kHz, scaled with the sample rate to keep ~6 Hz spacing; Hann window; a new frame every ~21 ms (87.5% overlap).
+  - **Display:** 20 Hz–20 kHz log axis; spectrum −90 to +6 dB calibrated so a sine reads its own peak level (full-scale sine = 0 dB); no tilt; EQ curve on its own ±18 dB scale.
+  - **EQ page:** a new EQ tab after FX; a large graph with draggable band handles (drag = frequency + gain, scroll = Q, double-click = reset, right-click = type) and a row of exact per-band controls. Analyzer on this page only until the Phase 12 layout pass.
+  - **Macros don't reach the EQ** for now; adding EQ targets later is additive.
+  - **CPU budget (closes part of §8's "CPU target + reference machine"):** reference machine = the development Mac mini (Intel Core i5-8500B, 6 cores, macOS 15.8). The EQ adds under 1% of one core on the audio thread at 48 kHz; the analyzer adds no blocking and no measurable audio-thread time (it only copies samples into a lock-free queue, only while the EQ page is open); the analyzer's FFT work stays under 2 ms per frame on the message thread. Later phases add their own lines.
+- **2026-12-05 — Phase 8 design decisions, round 2 (user's choices):**
+  - **Up to eight bands, usable as a 3-, 4- or 8-band EQ** (user's change to §3.8/§6's "4-band EQ"). Round 1's band rules (shared type list, ranges, controls) apply to every band; how the band count switches, and the defaults, are settled in round 3.
+  - **Names:** this EQ is the **Output EQ** (its tab reads "EQ"); the FX module's displayed name changes from "EQ" to **3-Band EQ**. Display text only: presets and automation store the module's index, and the 14-entry list keeps its order. Terms are in `GLOSSARY.md`.
+  - **Cuts and notch:** Low Cut and High Cut have a per-band Slope of 12 / 24 / 48 dB/oct (default 24), greyed out for other types; Q on a cut is the corner resonance, 0.71 flat at every slope. Notch is full depth, Q = width.
+  - **Stereo:** the Output EQ is linked (same filters on both channels, no mid/side). The analyzer shows, per frequency, the louder of left and right, so out-of-phase and one-sided content never cancels or reads low.
+  - **Hits:** a hit is a MIDI note-on (and from Phase 10 a TRIGGER detection). Each hit clears the peak hold, which then takes in only that hit's own audio (none of a choked predecessor's tail). On stop the live traces fall to the floor; the peak hold stays until the next hit. Live traces rise instantly and fall ~40 dB/s (tuned by eye, judged in the hands-on check). The input-trace and peak-hold switches save with the patch, like Log Scale.
+  - **Verify thresholds, fixed before the build:** flat Output EQ bit-identical to Phase 7; gain at each band's frequency within 0.1 dB for every type at 44.1 / 48 / 96 kHz; cuts −3 dB at the corner at Q 0.71 for every slope; notch below −40 dB; at 44.1 kHz, bells and shelves up to 16 kHz with Q ≤ 4 within 1 dB of the analog curve up to 20 kHz (plain biquads measured alongside for contrast; if the matched design misses, back to the user rather than loosening it); analyzer: 1 kHz and 50 Hz sines peak within 1% in frequency and 0.5 dB in level at 0 / −20 / −40 dBFS, at 44.1 / 48 / 96 kHz; with the consumer stalled the audio thread never waits or allocates; CPU against round 1's budget.
+- **2026-12-05 — Phase 8 design decisions, round 3 (user's choices):**
+  - **Band count 3 / 4 / 8:** one Output EQ whose band count sets how many bands are in use and shown; bands beyond it are silent and hidden but keep their settings. Saved with the patch, not offered for host automation; bands fade in or out over 20 ms on a switch. A new patch starts at 4 bands, flat.
+  - **One fixed default per band, ordered so every count is a sensible EQ:** 1 Low Shelf 60 Hz, 2 Bell 250 Hz, 3 High Shelf 8 kHz, 4 Bell 2.5 kHz, 5 Bell 120 Hz, 6 Bell 600 Hz, 7 Bell 1.2 kHz, 8 Bell 5 kHz, all 0 dB. Band numbers are labels, not frequency order. Supersedes round 1's four defaults (the same four settings at 4 bands).
+  - **Controls:** a strip of band buttons (one per band in use, showing type and on/off) and one editor row for the selected band; clicking a handle on the graph selects its band. Same pattern as the FX slot editor.
+  - **CPU budget at eight bands:** typical use (bells and shelves, settings still) under 1% of one core at 48 kHz; worst case (8 bands, all 48 dB cuts, all gliding) under 3%. The analyzer lines from round 1 stand.
+  - The verify thresholds from round 2 apply at every band count, plus a click-free count switch.
+- **2026-12-05 — Phase 8 build decisions** (shown to the user before the build, no objection): band changes glide over 20 ms like the FX controls; the graph draws the combined curve plus the selected band's own curve faintly; parameter IDs `eq.on` and `eq.bandN.on/type/freq/gain/q/slope` (permanent); the analyzer does no work while the EQ page is hidden or the editor is closed.
 - **2026-11-16 — Universal (Intel + Apple Silicon) build deferred until the product is finished** (Phase 14 release prep). Until then DOOF is built for the development Mac only, which is Intel x86_64; add `-DCMAKE_OSX_ARCHITECTURES="x86_64;arm64"` when the time comes.
 - **2026-11-16 — The company behind DOOF is 4Eternity.** `COMPANY_NAME` is `4Eternity` (the vendor hosts list DOOF under) and `BUNDLE_ID` is `com.4eternity.doof`. The manufacturer code stays `ECsy`: JUCE derives the VST3 class ID from the manufacturer and plugin codes, so changing either would orphan DOOF in every saved set, and hosts never display it. If it is ever to change to match the new name, it has to happen before DOOF is used in sets anyone cares about.
 
