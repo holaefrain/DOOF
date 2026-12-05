@@ -120,6 +120,7 @@ target_sources(DOOF
         src/OutputEQ.cpp          # the Output EQ engine: up to eight bands, click-free changes
         src/AnalyzerTap.cpp       # the analyzer's lock-free queue off the audio thread (Phase 8)
         src/Analyzer.cpp          # the analyzer's FFTs and traces, on the message thread
+        src/EQPage.cpp            # the EQ page: the graph, band tiles and the selected band's editor
 )
 
 # Compile-time definitions applied to the plugin target.
@@ -250,6 +251,7 @@ target_sources(DOOFIntegrationTests
         src/OutputEQ.cpp
         src/AnalyzerTap.cpp
         src/Analyzer.cpp
+        src/EQPage.cpp
 )
 
 target_include_directories(DOOFIntegrationTests PRIVATE src)

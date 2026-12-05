@@ -12,6 +12,7 @@
 #include "FXPage.h"
 #include "Analyzer.h"
 #include "OutputEQ.h"
+#include "EQPage.h"
 
 #include <juce_dsp/juce_dsp.h> // FFT for Phase5VerifyTest (c)
 
@@ -19,6 +20,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <functional>
 #include <vector>
 
@@ -5917,6 +5919,304 @@ public:
 };
 
 static Phase8StateTest phase8StateTest;
+
+// Phase8EditorTest — the EQ page and its tab, driven the way a person would through the real editor:
+// the analyzer's lifecycle, the controls, the tiles, and the graph's handles.
+class Phase8EditorTest : public juce::UnitTest
+{
+public:
+    Phase8EditorTest() : juce::UnitTest("Phase8Editor") {}
+
+    struct Rig
+    {
+        DOOFAudioProcessor processor;
+        std::unique_ptr<juce::AudioProcessorEditor> owned { processor.createEditor() };
+        DOOFAudioProcessorEditor& editor { *dynamic_cast<DOOFAudioProcessorEditor*>(owned.get()) };
+        EQPage& page { *dynamic_cast<EQPage*>(editor.findChildWithID(EQPage::pageID)) };
+        EQPage::Graph& graph { *dynamic_cast<EQPage::Graph*>(page.findChildWithID(EQPage::graphID)) };
+
+        void show() { editor.showPage(DOOFAudioProcessorEditor::Page::eq); }
+    };
+
+    // Counts gestures per parameter, to check the graph brackets its edits the way a host expects.
+    struct GestureCounter : public juce::AudioProcessorListener
+    {
+        std::map<int, int> begun, ended;
+        void audioProcessorParameterChanged(juce::AudioProcessor*, int, float) override {}
+        void audioProcessorChanged(juce::AudioProcessor*, const ChangeDetails&) override {}
+        void audioProcessorParameterChangeGestureBegin(juce::AudioProcessor*, int index) override { ++begun[index]; }
+        void audioProcessorParameterChangeGestureEnd(juce::AudioProcessor*, int index) override { ++ended[index]; }
+    };
+
+    static juce::MouseEvent mouseAt(juce::Component& c, juce::Point<float> position, int clicks = 1, bool dragged = false)
+    {
+        return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), position, juce::ModifierKeys(),
+                                1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &c, &c, juce::Time::getCurrentTime(), position,
+                                juce::Time::getCurrentTime(), clicks, dragged);
+    }
+
+    static int indexOf(DOOFAudioProcessor& p, const juce::String& id)
+    {
+        return p.apvts.getParameter(id)->getParameterIndex();
+    }
+
+    // The curve's value at the pixel column nearest hz.
+    static float curveAt(const EQPage::Graph& graph, double hz)
+    {
+        int nearest = 0;
+        for (int i = 1; i < graph.getNumColumns(); ++i)
+            if (std::abs(std::log(graph.getColumnFrequency(i) / hz)) < std::abs(std::log(graph.getColumnFrequency(nearest) / hz)))
+                nearest = i;
+        return graph.getCurve()[(size_t) nearest];
+    }
+
+    void runTest() override
+    {
+        using namespace Phase8Fixtures;
+        using Phase7EditorTest = ::Phase7EditorTest;
+        using OutputEQ::BandType;
+
+        beginTest("(a) The EQ tab swaps in the EQ page, which runs the analyzer only while it shows - not on another page, not once the editor closes");
+        {
+            Rig r;
+            auto& tap = r.processor.getAnalyzerTap();
+            auto* eqTab = Phase7EditorTest::find<juce::TextButton>(r.editor, DOOFAudioProcessorEditor::eqTabID);
+            auto* fxTab = Phase7EditorTest::find<juce::TextButton>(r.editor, DOOFAudioProcessorEditor::fxTabID);
+            auto* editTab = Phase7EditorTest::find<juce::TextButton>(r.editor, DOOFAudioProcessorEditor::editTabID);
+            expect(eqTab != nullptr && fxTab != nullptr && editTab != nullptr);
+            if (eqTab == nullptr || fxTab == nullptr || editTab == nullptr)
+                return;
+
+            expect(! r.page.isVisible() && ! tap.isActive(), "Opens on the Edit page with the analyzer idle");
+
+            eqTab->onClick();
+            expect(r.page.isVisible() && tap.isActive() && eqTab->getToggleState());
+            expect(r.editor.getPage() == DOOFAudioProcessorEditor::Page::eq);
+            expect(! Phase7EditorTest::firstOfType<EnvelopeCanvas>(r.editor)->isVisible(), "Nothing from the Edit page shows through");
+
+            fxTab->onClick();
+            expect(! r.page.isVisible() && ! tap.isActive(), "Another page: the analyzer stops");
+            expect(r.editor.findChildWithID(FXPage::pageID)->isVisible());
+
+            eqTab->onClick();
+            expect(! r.editor.findChildWithID(FXPage::pageID)->isVisible() && tap.isActive());
+            editTab->onClick();
+            expect(! tap.isActive());
+
+            eqTab->onClick();
+            r.owned.reset();
+            expect(! tap.isActive(), "Closing the editor on the EQ page stops the analyzer");
+        }
+
+        beginTest("(b) The top row follows its parameters both ways; the Input and Peak Hold switches write the patch's analyzer settings");
+        {
+            Rig r;
+            r.show();
+            auto* on = Phase7EditorTest::find<juce::ToggleButton>(r.page, EQPage::eqOnID);
+            auto* count = Phase7EditorTest::find<juce::ComboBox>(r.page, EQPage::bandCountID);
+            auto* input = Phase7EditorTest::find<juce::ToggleButton>(r.page, EQPage::inputTraceID);
+            auto* hold = Phase7EditorTest::find<juce::ToggleButton>(r.page, EQPage::peakHoldID);
+
+            expect(on->getToggleState() && input->getToggleState() && hold->getToggleState());
+            expectEquals(count->getText(), juce::String("4 Bands"));
+
+            count->setSelectedId(3, juce::sendNotificationSync);
+            expectEquals(juce::roundToInt(raw(r.processor, ParamIDs::eqBands)), 2);
+            set(r.processor, ParamIDs::eqBands, 0.0f);
+            Phase7EditorTest::pump(50);
+            expectEquals(count->getText(), juce::String("3 Bands"));
+
+            on->setToggleState(false, juce::sendNotificationSync);
+            expectEquals(raw(r.processor, ParamIDs::eqOn), 0.0f);
+
+            input->setToggleState(false, juce::sendNotificationSync);
+            expect(! r.processor.getAnalyzerViewPrefs().inputTrace);
+            hold->setToggleState(false, juce::sendNotificationSync);
+            expect(! r.processor.getAnalyzerViewPrefs().peakHold);
+
+            // A preset load puts them back; the page follows.
+            r.processor.getAnalyzerViewPrefs() = {};
+            r.page.refresh();
+            expect(input->getToggleState() && hold->getToggleState());
+        }
+
+        beginTest("(c) A tile per band in use; clicking one points the editor at that band; lowering the count moves the selection");
+        {
+            Rig r;
+            r.show();
+            auto visibleTiles = [&]
+            {
+                int n = 0;
+                for (int band = 0; band < OutputEQ::kMaxBands; ++band)
+                    n += r.page.findChildWithID(EQPage::bandTileID(band))->isVisible() ? 1 : 0;
+                return n;
+            };
+            expectEquals(visibleTiles(), 4);
+
+            setBandCount(r.processor, 8);
+            r.page.refresh();
+            expectEquals(visibleTiles(), 8);
+
+            r.page.findChildWithID(EQPage::bandTileID(6))->mouseDown(mouseAt(*r.page.findChildWithID(EQPage::bandTileID(6)), {}));
+            expectEquals(r.page.getSelectedBand(), 6);
+
+            auto* freq = Phase7EditorTest::find<juce::Slider>(r.page, EQPage::bandFreqID);
+            expectEquals(freq->getTextFromValue(freq->getValue()), juce::String("1.20 kHz"), "Band 7 starts at 1.2 kHz");
+            freq->setValue(3000.0, juce::sendNotificationSync);
+            expectWithinAbsoluteError(raw(r.processor, ParamIDs::eqBandFreq(6)), 3000.0f, 1.0f);
+            expectWithinAbsoluteError(raw(r.processor, ParamIDs::eqBandFreq(5)), 600.0f, 0.01f, "Band 6 untouched");
+
+            freq->setValue(freq->getDoubleClickReturnValue(), juce::sendNotificationSync);
+            expectWithinAbsoluteError(raw(r.processor, ParamIDs::eqBandFreq(6)), 1200.0f, 0.1f, "Double-click returns to the band's own start");
+
+            setBandCount(r.processor, 3);
+            r.page.refresh();
+            expectEquals(visibleTiles(), 3);
+            expectEquals(r.page.getSelectedBand(), 2, "Band 7 left use: the selection moves to band 3");
+        }
+
+        beginTest("(d) The editor greys what a type doesn't use - gain on cuts and the notch, slope on all but the cuts - and follows the host");
+        {
+            Rig r;
+            r.show();
+            r.page.selectBand(1);
+            auto* gain = Phase7EditorTest::find<juce::Slider>(r.page, EQPage::bandGainID);
+            auto* slope = Phase7EditorTest::find<juce::ComboBox>(r.page, EQPage::bandSlopeID);
+            auto* type = Phase7EditorTest::find<juce::ComboBox>(r.page, EQPage::bandTypeID);
+            expect(gain->isEnabled() && ! slope->isEnabled(), "A bell has gain and no slope");
+
+            type->setSelectedId((int) BandType::lowCut + 1, juce::sendNotificationSync);
+            r.page.refresh();
+            expectEquals(juce::roundToInt(raw(r.processor, ParamIDs::eqBandType(1))), (int) BandType::lowCut);
+            expect(! gain->isEnabled() && slope->isEnabled(), "A cut has a slope and no gain");
+
+            set(r.processor, ParamIDs::eqBandType(1), (float) (int) BandType::notch);
+            r.page.refresh();
+            expectEquals(type->getText(), juce::String("Notch"));
+            expect(! gain->isEnabled() && ! slope->isEnabled(), "A notch has neither");
+        }
+
+        beginTest("(e) The handles: drag for frequency and gain as one gesture each, scroll for Q, double-click to reset, right-click for the type");
+        {
+            Rig r;
+            r.show();
+            GestureCounter gestures;
+            r.processor.addListener(&gestures);
+            auto& g = r.graph;
+
+            const auto start = g.handlePosition(1);
+            expectWithinAbsoluteError(start.x, g.xForFrequency(250.0), 0.01f);
+            expectWithinAbsoluteError(start.y, g.yForGain(0.0), 0.01f);
+            expectEquals(g.bandAt(start), 1);
+            expectEquals(g.bandAt(start + juce::Point<float>(40.0f, 40.0f)), -1);
+
+            const juce::Point<float> target { g.xForFrequency(1000.0), g.yForGain(6.0) };
+            g.mouseDown(mouseAt(g, start));
+            g.mouseDrag(mouseAt(g, (start + target) * 0.5f, 1, true));
+            g.mouseDrag(mouseAt(g, target, 1, true));
+            g.mouseUp(mouseAt(g, target, 1, true));
+            expectWithinAbsoluteError(raw(r.processor, ParamIDs::eqBandFreq(1)), 1000.0f, 2.0f);
+            expectWithinAbsoluteError(raw(r.processor, ParamIDs::eqBandGain(1)), 6.0f, 0.02f);
+            expectEquals(r.page.getSelectedBand(), 1);
+            const int freqIndex = indexOf(r.processor, ParamIDs::eqBandFreq(1)), gainIndex = indexOf(r.processor, ParamIDs::eqBandGain(1));
+            expect(gestures.begun[freqIndex] == 1 && gestures.ended[freqIndex] == 1, "One gesture for the frequency");
+            expect(gestures.begun[gainIndex] == 1 && gestures.ended[gainIndex] == 1, "One gesture for the gain");
+
+            // A cut's handle moves its frequency only.
+            set(r.processor, ParamIDs::eqBandType(0), (float) (int) BandType::lowCut);
+            r.page.refresh();
+            const auto cut = g.handlePosition(0);
+            g.mouseDown(mouseAt(g, cut));
+            g.mouseDrag(mouseAt(g, { g.xForFrequency(100.0), g.yForGain(10.0) }, 1, true));
+            g.mouseUp(mouseAt(g, {}, 1, true));
+            expectWithinAbsoluteError(raw(r.processor, ParamIDs::eqBandFreq(0)), 100.0f, 0.5f);
+            expect(juce::exactlyEqual(raw(r.processor, ParamIDs::eqBandGain(0)), 0.0f), "A cut has no gain to drag");
+
+            // Scroll up over band 2: narrower.
+            const juce::MouseWheelDetails wheel { 0.0f, 0.5f, false, false, false };
+            g.mouseWheelMove(mouseAt(g, g.handlePosition(1)), wheel);
+            expectWithinAbsoluteError(raw(r.processor, ParamIDs::eqBandQ(1)), 2.0f, 0.01f);
+
+            // Double-click: frequency, gain and Q back where band 2 starts.
+            const auto moved = g.handlePosition(1);
+            g.mouseDown(mouseAt(g, moved, 2));
+            g.mouseDoubleClick(mouseAt(g, moved, 2));
+            g.mouseUp(mouseAt(g, moved, 2));
+            expectWithinAbsoluteError(raw(r.processor, ParamIDs::eqBandFreq(1)), 250.0f, 0.01f);
+            expect(juce::exactlyEqual(raw(r.processor, ParamIDs::eqBandGain(1)), 0.0f), "Reset lands on exactly 0 dB, out of the signal path");
+            expectWithinAbsoluteError(raw(r.processor, ParamIDs::eqBandQ(1)), 1.0f, 1.0e-6f);
+            expect(gestures.begun[freqIndex] == gestures.ended[freqIndex], "Every gesture begun was ended");
+
+            // The right-click menu.
+            g.applyTypeMenuResult(1, (int) BandType::highShelf + 1);
+            expectEquals(juce::roundToInt(raw(r.processor, ParamIDs::eqBandType(1))), (int) BandType::highShelf);
+            g.applyTypeMenuResult(1, EQPage::Graph::kMenuToggleOn);
+            expectEquals(raw(r.processor, ParamIDs::eqBandOn(1)), 0.0f);
+
+            r.processor.removeListener(&gestures);
+        }
+
+        beginTest("(f) The graph draws the EQ the parameters describe: a band's boost at its frequency, nothing from a band out of use or switched off");
+        {
+            Rig r;
+            r.show();
+            auto& g = r.graph;
+
+            float flattest = 0.0f;
+            for (const float db : g.getCurve())
+                flattest = std::max(flattest, std::abs(db));
+            expect(juce::exactlyEqual(flattest, 0.0f), "A new patch's EQ is a flat line");
+
+            setBand(r.processor, 1, BandType::bell, 1000.0f, 6.0f);
+            r.page.refresh();
+            expectWithinAbsoluteError(curveAt(g, 1000.0), 6.0f, 0.05f);
+
+            setBand(r.processor, 4, BandType::bell, 200.0f, 12.0f, 4.0f);
+            r.page.refresh();
+            const float withoutBand5 = curveAt(g, 200.0);
+            setBandCount(r.processor, 8);
+            r.page.refresh();
+            expectWithinAbsoluteError(curveAt(g, 200.0) - withoutBand5, 12.0f, 0.2f, "Band 5 at 8 bands");
+
+            set(r.processor, ParamIDs::eqBandOn(4), 0.0f);
+            r.page.refresh();
+            expectWithinAbsoluteError(curveAt(g, 200.0), withoutBand5, 1.0e-4f, "Band 5 switched off");
+        }
+
+        beginTest("(g) The analyzer through the page: the processor's audio shows on the graph's traces while the page shows, and stops when it doesn't");
+        {
+            Rig r;
+            steadyTone(r.processor, 0, 200.0);
+            setBand(r.processor, 1, BandType::bell, 200.0f, 6.0f);
+            r.processor.prepareToPlay(kSr, kBlock);
+            r.show();
+
+            for (int block = 0; block < (int) (0.6 * kSr) / kBlock; ++block)
+            {
+                juce::AudioBuffer<float> buffer(2, kBlock);
+                juce::MidiBuffer midi;
+                if (block == 0)
+                    midi.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8) 100), 0);
+                r.processor.processBlock(buffer, midi);
+                r.page.tick(0.0);
+            }
+
+            const std::vector<double> at200 { 200.0 };
+            float input = 0.0f, output = 0.0f;
+            r.page.getAnalyzer().buildCurve(Analyzer::Trace::input, at200.data(), 1, &input);
+            r.page.getAnalyzer().buildCurve(Analyzer::Trace::output, at200.data(), 1, &output);
+            expectWithinAbsoluteError(output - input, 6.0f, 0.3f);
+
+            r.editor.showPage(DOOFAudioProcessorEditor::Page::edit);
+            juce::AudioBuffer<float> buffer(2, kBlock);
+            juce::MidiBuffer midi;
+            r.processor.processBlock(buffer, midi);
+            expectEquals(r.processor.getAnalyzerTap().getNumReady(), 0, "Hidden, the page takes nothing from the audio thread");
+        }
+    }
+};
+
+static Phase8EditorTest phase8EditorTest;
 
 // ── Test runner entry point ────────────────────────────────────────────────────
 

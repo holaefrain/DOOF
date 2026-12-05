@@ -5,6 +5,7 @@
 #include "ClickPanel.h"
 #include "SubPanel.h"
 #include "FXPage.h"
+#include "EQPage.h"
 #include <array>
 #include <memory>
 
@@ -41,12 +42,13 @@ public:
     static const char* const tuneSliderID;
     static const char* const keyRootSliderID;
 
-    // The page tabs (§4: Edit · FX · EQ · Limiter · Settings - the first two exist from Phase 7).
-    enum class Page { edit, fx };
+    // The page tabs (§4: Edit · FX · EQ · Limiter · Settings - the first three exist from Phase 8).
+    enum class Page { edit, fx, eq };
     void showPage(Page page);
     Page getPage() const { return currentPage; }
     static const char* const editTabID;
     static const char* const fxTabID;
+    static const char* const eqTabID;
 
 private:
     // Shared by keyPressed and the undo/redo buttons. Either model's
@@ -126,12 +128,15 @@ private:
     // Height SubPanel takes from the bottom of the editing area when it is showing.
     static constexpr int kSubPanelHeight = 110;
 
-    // The page tabs, and the FX page (Phase 7). The Edit page is every other control in this class:
-    // they stay direct children, shown and hidden as a set, so nothing about them moved for FX.
+    // The page tabs, the FX page (Phase 7) and the EQ page (Phase 8). The Edit page is every other
+    // control in this class: they stay direct children, shown and hidden as a set, so nothing about
+    // them moved for FX or EQ.
     juce::TextButton editTab { "Edit" };
     juce::TextButton fxTab   { "FX" };
+    juce::TextButton eqTab   { "EQ" };
     Page currentPage = Page::edit;
     FXPage fxPage;
+    EQPage eqPage;
 
     // Height of the tab row across the top of every page.
     static constexpr int kTabRowHeight = 28;

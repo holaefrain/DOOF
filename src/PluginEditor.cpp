@@ -12,12 +12,14 @@ const char* const DOOFAudioProcessorEditor::tuneSliderID    = "masterTune";
 const char* const DOOFAudioProcessorEditor::keyRootSliderID = "keyRoot";
 const char* const DOOFAudioProcessorEditor::editTabID       = "tabEdit";
 const char* const DOOFAudioProcessorEditor::fxTabID         = "tabFX";
+const char* const DOOFAudioProcessorEditor::eqTabID         = "tabEQ";
 
 DOOFAudioProcessorEditor::DOOFAudioProcessorEditor(DOOFAudioProcessor& p)
     : AudioProcessorEditor(&p), audioProcessor(p),
       clickPanel(p.apvts, p.getClickSamples()),
       subPanel(p.apvts),
       fxPage(p),
+      eqPage(p),
       envelopeCanvas(p.getLayer(0).pitchModel, juce::Range<double>(20.0, 220.0),
                      p.getLayer(0).ampModel,   juce::Range<double>(0.0, 1.0),
                      juce::jmax(p.getLayer(0).pitchModel.getLength(), p.getLayer(0).ampModel.getLength()), p)
@@ -207,7 +209,7 @@ DOOFAudioProcessorEditor::DOOFAudioProcessorEditor(DOOFAudioProcessor& p)
     addAndMakeVisible(loadPresetButton);
 
     // Page tabs. Radio buttons, so exactly one is lit.
-    for (auto* tab : { &editTab, &fxTab })
+    for (auto* tab : { &editTab, &fxTab, &eqTab })
     {
         tab->setClickingTogglesState(true);
         tab->setRadioGroupId(0x5047); // "PG"
@@ -216,10 +218,13 @@ DOOFAudioProcessorEditor::DOOFAudioProcessorEditor(DOOFAudioProcessor& p)
     }
     editTab.setComponentID(editTabID);
     fxTab.setComponentID(fxTabID);
+    eqTab.setComponentID(eqTabID);
     editTab.setToggleState(true, juce::dontSendNotification);
     editTab.onClick = [this] { showPage(Page::edit); };
     fxTab.onClick   = [this] { showPage(Page::fx); };
+    eqTab.onClick   = [this] { showPage(Page::eq); };
     addChildComponent(fxPage);
+    addChildComponent(eqPage);
     // 700 tall: the Sub panel (Phase 6) and the page tabs (Phase 7) share what the canvas used to have.
     setSize(800, 700);
 
@@ -265,11 +270,13 @@ void DOOFAudioProcessorEditor::resized()
     auto tabRow = bounds.removeFromTop(kTabRowHeight);
     editTab.setBounds(tabRow.removeFromLeft(80).reduced(2));
     fxTab.setBounds(tabRow.removeFromLeft(80).reduced(2));
+    eqTab.setBounds(tabRow.removeFromLeft(80).reduced(2));
     loadPresetButton.setBounds(tabRow.removeFromRight(70).reduced(2));
     savePresetButton.setBounds(tabRow.removeFromRight(70).reduced(2));
 
-    // Everything below the tabs is the FX page when it shows.
+    // Everything below the tabs is the FX or EQ page when one shows.
     fxPage.setBounds(bounds);
+    eqPage.setBounds(bounds);
 
     auto topBar = bounds.removeFromTop(24);
     pitchLogToggle.setBounds(topBar.removeFromLeft(160).reduced(2));
@@ -335,8 +342,8 @@ void DOOFAudioProcessorEditor::applyViewPrefsToUI()
 
 void DOOFAudioProcessorEditor::refreshContextualPanel()
 {
-    // The FX page covers the editing area; nothing here may show through it. showPage puts the
-    // panel back on returning to the Edit page.
+    // The FX and EQ pages cover the editing area; nothing here may show through them. showPage
+    // puts the panel back on returning to the Edit page.
     if (currentPage != Page::edit)
         return;
 
@@ -409,15 +416,20 @@ void DOOFAudioProcessorEditor::showPage(Page page)
     currentPage = page;
     const bool edit = (page == Page::edit);
 
-    (edit ? editTab : fxTab).setToggleState(true, juce::dontSendNotification);
+    auto& tab = edit ? editTab : (page == Page::fx ? fxTab : eqTab);
+    tab.setToggleState(true, juce::dontSendNotification);
 
     for (auto* component : editPageFixtures())
         component->setVisible(edit);
 
+    // The outgoing page goes first: hiding the EQ page is what stops the analyzer.
+    if (page != Page::fx)
+        fxPage.setVisible(false);
+    if (page != Page::eq)
+        eqPage.setVisible(false);
+
     if (edit)
     {
-        fxPage.setVisible(false);
-
         // Re-decided from scratch: the contextual panel may have changed type while hidden.
         lastShownLayer = lastShownType = -1;
         refreshContextualPanel();
@@ -431,7 +443,7 @@ void DOOFAudioProcessorEditor::showPage(Page page)
                  &ampLengthCaption, &ampLengthValue })
             component->setVisible(false);
 
-        fxPage.setVisible(true);
+        (page == Page::fx ? static_cast<juce::Component&>(fxPage) : eqPage).setVisible(true);
     }
 }
 
