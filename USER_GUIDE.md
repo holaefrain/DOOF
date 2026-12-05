@@ -235,7 +235,7 @@ DOOF holds the lock by bending the pitch very slightly over the tenth of a secon
 
 ## The FX page
 
-The tabs at the top left switch between the **Edit** page (layers, curves, panels) and the **FX** page. **Save…** and **Load…** sit at the top right on both.
+The tabs at the top left switch between the **Edit** page (layers, curves, panels), the **FX** page and the [EQ page](#the-eq-page). **Save…** and **Load…** sit at the top right on all three.
 
 ### Routing
 
@@ -308,6 +308,94 @@ Oversampling adds a small delay, about 1–1.5 ms per oversampled module at 44.1
 
 ---
 
+## The EQ page
+
+The **EQ** tab holds the **Output EQ** and the spectrum analyzer.
+
+The Output EQ shapes the finished sound: it comes after the FX page's Master channel and before the master gain. The **3-Band EQ** module on the FX page is a different thing. Put that in an insert to shape a sound before it's distorted.
+
+### The top row
+
+- **On** switches the whole Output EQ on or off.
+- **3 / 4 / 8 Bands** sets how many bands are in use.
+  - Bands beyond the count are silent and hidden, but keep their settings, so going back up finds them as you left them.
+  - A new patch starts at 4 bands.
+  - The band count saves with the patch, but your DAW can't automate it.
+- **Input** and **Peak Hold** show or hide those two analyzer lines (see [The analyzer](#the-analyzer)). Both save with the patch.
+
+### Bands
+
+Every band can be any of six types:
+
+| Type | What it does | Controls |
+|---|---|---|
+| **Bell** | Boosts or cuts around its frequency. Higher Q is narrower. | Freq, Gain, Q |
+| **Low Shelf** / **High Shelf** | Boosts or cuts everything below (or above) its frequency, reaching half its gain at the frequency. Q shapes the corner: 0.71 is a plain corner, higher adds a bump. | Freq, Gain, Q |
+| **Low Cut** / **High Cut** | Removes everything below (or above) its frequency, at 12, 24 or 48 dB per octave (**Slope**). At Q 0.71 it's 3 dB down at the frequency; higher Q adds a resonant peak at the corner. | Freq, Q, Slope |
+| **Notch** | Removes a narrow band completely. Q sets the width. | Freq, Q |
+
+Every band reaches the full range: Freq 20 Hz–20 kHz, Gain ±18 dB, Q 0.1–18.
+
+The bands start as follows, all at 0 dB. The order is chosen so 3, 4 and 8 bands each make a sensible EQ, so band numbers are labels, not frequency order.
+
+| Band | Type | Freq |
+|---|---|---|
+| 1 | Low Shelf | 60 Hz |
+| 2 | Bell | 250 Hz |
+| 3 | High Shelf | 8 kHz |
+| 4 | Bell | 2.5 kHz |
+| 5 | Bell | 120 Hz |
+| 6 | Bell | 600 Hz |
+| 7 | Bell | 1.2 kHz |
+| 8 | Bell | 5 kHz |
+
+A bell or shelf at exactly 0 dB does nothing and uses no CPU. With every band flat, which is the default, DOOF sounds exactly as it did before the EQ existed.
+
+Every change is click-free:
+- Frequency, gain and Q glide to their new values.
+- Switching a band on or off, changing its type or slope, or changing the band count fades the band out and back in over a few milliseconds.
+
+The bells and shelves keep the shape of an analog EQ all the way up to 20 kHz. A plain digital EQ squeezes its curves as they approach the top of the range.
+
+### The graph
+
+The frequency runs across, from 20 Hz to 20 kHz.
+
+- **The orange line** is the whole EQ's curve, read against the dB scale on the right (±18 dB). It turns grey while the EQ is switched off. The selected band's own curve is shaded in that band's colour.
+- **Each band in use has a numbered handle.** A band that's switched off has a faded handle.
+  - **Drag** a handle to set the band's frequency and gain. A cut's or notch's handle has no gain to set: it sits on the 0 dB line and moves sideways only.
+  - **Scroll** over a handle to change its Q. Scroll up for narrower.
+  - **Double-click** a handle to put its frequency, gain and Q back where the band starts. Its type and slope stay.
+  - **Right-click** a handle to pick its type, or to switch it on or off.
+  - **Click** a handle to select that band in the editor below.
+
+### The analyzer
+
+Behind the curve is the spectrum of the sound, read against the scale on the left. That scale is calibrated so a sine reads its own peak level: a full-scale sine reads 0 dB.
+
+- **The filled blue trace** is what comes out of the Output EQ.
+- **The faint white line** is what goes in, so you can see what the EQ is doing. **Input** hides it.
+- **The yellow line is the peak hold:** the loudest each frequency got during the current hit. It starts again at every new note and shows only that note's own sound, never the tail of the one before. **Peak Hold** hides it.
+
+Good to know:
+- The live traces jump up at once and fall back at about 40 dB a second, so a kick's shape stays readable as it plays.
+- At each frequency the analyzer shows the louder of left and right. Out-of-phase or one-sided sound, such as a ping-pong delay, never cancels out or reads low.
+- The analyzer reads the sound before the master gain, so its levels are the mix's own.
+- It runs only while the EQ page is showing. On any other page, or with the window closed, it uses no CPU at all.
+
+### The band editor
+
+Below the graph, a tile for each band in use shows its number, type and an on/off light in the band's colour. Click a tile, or a band's handle, to edit that band in the row below.
+
+The row has **Type**, **On**, **Freq**, **Gain**, **Q** and **Slope**:
+- Controls the type doesn't use are greyed out.
+- Double-click a knob to return it to that band's starting value.
+- Click a knob's value to type one in; "2.5k" works.
+
+Your DAW sees each band's controls as **Output EQ Band 1–8 On / Type / Freq / Gain / Q / Slope**, plus **Output EQ On**.
+
+---
+
 ## Undo and redo
 
 - **Cmd+Z** to undo, **Cmd+Shift+Z** to redo (Ctrl on Windows).
@@ -321,13 +409,13 @@ Loading a preset clears the history: a freshly loaded patch isn't an edit you ca
 
 ## Presets
 
-**Save…** and **Load…** (top right, on either page) write and read a `.doof` file. It holds the complete patch: every layer's type, level, mute, solo and route, each layer's click type, tone and decay, each layer's harmonics, sustain and phase, both envelopes for all five layers (including which nodes are keytracked and phase-locked), each layer's Length and view settings, Tune, Key Root, the master gain, and the whole FX section: every slot's module and settings, the insert levels, oversampling, the macros, and what each macro drives.
+**Save…** and **Load…** (top right, on every page) write and read a `.doof` file. It holds the complete patch: every layer's type, level, mute, solo and route, each layer's click type, tone and decay, each layer's harmonics, sustain and phase, both envelopes for all five layers (including which nodes are keytracked and phase-locked), each layer's Length and view settings, Tune, Key Root, the master gain, the whole FX section (every slot's module and settings, the insert levels, oversampling, the macros, and what each macro drives), and the Output EQ: its band count, every band's settings, and the analyzer's Input and Peak Hold switches.
 
 A preset stores which sample *slot* a Click layer uses, not the file. Renaming or reordering the files in `resources/clicks/` changes what those presets play.
 
 This is the same state your DAW saves with its project, so a patch that sounds right in the plugin will sound right when you reopen the session.
 
-Older `.doof` files still load. A preset saved before layers existed opens as the single-layer patch it described, with the other four layers returned to their factory state. A preset saved before the FX section existed opens with every slot empty and every layer on Dry, which is exactly how it sounded.
+Older `.doof` files still load. A preset saved before layers existed opens as the single-layer patch it described, with the other four layers returned to their factory state. A preset saved before the FX section existed opens with every slot empty and every layer on Dry, which is exactly how it sounded. A preset saved before the Output EQ existed opens with a flat EQ at 4 bands, which changes nothing.
 
 ---
 
@@ -335,7 +423,7 @@ Older `.doof` files still load. A preset saved before layers existed opens as th
 
 So you know where the edges are:
 
-- **The 4-band EQ with a spectrum analyzer, and the master limiter** (Phases 8–9).
+- **The master limiter** (Phase 9).
 - **Sidechain triggering** (Phase 10).
 - **Preset browser and drag-out export** (Phase 11) — for now, presets are plain `.doof` files you manage yourself.
 - **The finished skin** (Phase 12). The current flat dark look is a working surface, not the intended design.

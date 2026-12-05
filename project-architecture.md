@@ -150,13 +150,13 @@ Define and verify this state machine on paper before Phase 1; it's cheap now and
 - **Phase lock / phase align**: lock phase from a chosen node onward; edits before it don't disturb downstream phase alignment.
 
 ### 3.7 FX suite — Tier L
-- Modules: Clip, Tube, Wave, Tape distortion; Bit Crusher; Ring Modulator; Delay; Reverb; Filter; Drive; **dual Compressors**; EQ.
+- Modules: Clip, Tube, Wave, Tape distortion; Bit Crusher; Ring Modulator; Delay; Reverb; Filter; Drive; **dual Compressors**; 3-Band EQ (for shaping before distortion; not the Output EQ of §3.8).
 - **2 insert channels + a master channel**; 5 layers routable through them; swappable module slots.
 - **4 FX Macros** assignable to any internal FX parameter.
 - (Deep dive §7.1.)
 
 ### 3.8 EQ + spectral analyzer — Tier L
-- **4-band EQ** with a **real-time spectral analyzer**. (Deep dive §7.2.)
+- **Output EQ** of up to **8 bands, used as a 3-, 4- or 8-band EQ**, after the master FX, with a **real-time spectral analyzer** on its own EQ page. (Deep dive §7.2.)
 
 ### 3.9 Output stage — Tier L
 - **Master limiter**: adjustable release + lookahead; pre/post gain selection.
@@ -249,7 +249,7 @@ Each phase lists what to **Build** and a concrete **Verify** test you can actual
 - **Verify:** For each module — bypass = **bit-identical null test**; engaged = measured response matches spec (e.g. filter −3 dB point at the set cutoff; bitcrusher quantization steps visible in the waveform). Route only layer 2 to Insert A, solo that route — only layer 2's processed signal is present. Assign a macro to a cutoff and sweep — the cutoff tracks. Compare oversampled vs non-oversampled distortion via FFT — less aliasing with oversampling. Automate a param fast — no zipper noise. **Pass = every module + routing + macro check passes.**
 
 ### Phase 8 — EQ + spectral analyzer
-- **Build:** 4-band EQ; real-time FFT analyzer overlay. (§7.2.)
+- **Build:** Output EQ of up to 8 bands (used as 3, 4 or 8), after the master FX; real-time FFT analyzer behind its curve on a new EQ page. (§7.2.)
 - **Verify:** Set an EQ band and sweep a sine through it — measured gain at the band frequency matches the control within tolerance. Feed a 1 kHz sine — the analyzer peak sits at 1 kHz at the correct level. Run a stall/thread check with the analyzer active — **no audio-thread blocking**; CPU within budget. **Pass = measured EQ response + correct analyzer + no stalls.**
 
 ### Phase 9 — Master limiter + output
@@ -287,7 +287,7 @@ Route any of 5 layers through 2 insert FX channels, then a master FX channel; sw
 ```
 Layer 1 ┐
 Layer 2 ┤  per-layer assign     Insert A (N module slots) ┐
-Layer 3 ┼──────────────────────► Insert B (N module slots) ┼─► Master FX ─► Limiter ─► Out
+Layer 3 ┼──────────────────────► Insert B (N module slots) ┼─► Master FX ─► Output EQ ─► Limiter ─► Out
 Layer 4 ┤  (A, B, both, or dry)                            ┘
 Layer 5 ┘
 ```
@@ -299,9 +299,12 @@ Layer 5 ┘
 - **Decided (2026-11-17, user's choices):** six slots per channel; free reordering by drag-to-swap; both a single Compressor module and a Dual Comp module; "Both" routes a layer to the two inserts in parallel at full level. Details and the build decisions are in dev-log.md.
 
 ### 7.2 EQ with spectral analyzer
-- **EQ:** 4 bands of biquad/IIR (`juce::dsp::IIR`) — typical low shelf, two bells, high shelf (confirm). Per-band freq/gain/Q/on-off; smooth coefficient changes.
-- **Analyzer:** windowed FFT (`juce::dsp::FFT`), Hann, size ~2048 with overlap (*finalize in design*). **The FFT runs off the audio thread** — the audio thread only copies samples into a lock-free FIFO; a timer/GUI path computes magnitudes and paints. Log frequency axis, smoothed magnitude, correct dB scaling, EQ curve overlaid on the live spectrum.
-- **Test:** scaling verified against known tones; zero audio-thread stalls; EQ response matches controls.
+- **Output EQ:** after the Master channel, on the stereo signal (linked, no mid/side), before the master gain; the Phase 9 limiter follows it. Up to 8 bands; a band count of 3, 4 or 8 sets how many are in use and shown, and the rest are silent but keep their settings. Each band picks from one append-only type list: Bell, Low Shelf, High Shelf, Low Cut, High Cut (12/24/48 dB/oct), Notch. Per band On, Freq 20 Hz–20 kHz, Gain ±18 dB, Q 0.1–18, Slope; one EQ On switch. One fixed default per band, ordered so every count is a sensible EQ; all flat, so a flat EQ is bit-identical to none.
+- **Filters:** analog-matched ("decramped") bells and shelves, so the top octave follows the analog curve; Butterworth cuts; a true notch. Minimum-phase, zero latency, double precision. Changes glide (20 ms); type, slope, on/off and count changes fade the band out and in.
+- **Analyzer:** `juce::dsp::FFT`, 8192 points at 44.1/48 kHz (scaled with the sample rate to keep ~6 Hz spacing), Hann, a frame every ~21 ms (87.5% overlap). **The FFT runs off the audio thread** — the audio thread only copies the EQ's input and output and each hit into a lock-free queue, dropping whole spans rather than waiting, and only while the EQ page shows. Traces: the EQ's output (filled), its input (faint), and a per-hit peak hold that clears at each hit and takes in only that hit's own audio. Each trace shows the louder of left and right. Live traces rise at once and fall at 40 dB/s. 20 Hz–20 kHz log axis; spectrum −90 to +6 dB, calibrated so a sine reads its own peak level; EQ curve on its own ±18 dB scale.
+- **EQ page:** a tab after FX. A graph with a handle per band (drag = freq + gain, scroll = Q, double-click = reset, right-click = type/on), a tile per band in use, and one editor row for the selected band.
+- **Test:** sine sweeps through each type and slope at three rates and every count; analyzer read against known sines; flat EQ bit-identical; no waiting or allocation on the audio thread with the analyzer stalled or busy; CPU against budget.
+- **Decided (2026-12-05, user's choices):** everything above, over three design rounds, plus the accuracy limits the analog-matched design actually reaches. Details, thresholds and measurements are in dev-log.md.
 
 ### 7.3 TRIGGER — sidechain setup
 - **Plumbing:** declare a sidechain input bus (main out + sidechain in); read the sidechain buffer in `processBlock`. Validate `isBusesLayoutSupported` so non-sidechain hosts still load (TRIGGER simply unavailable). *Confirm the exact bus pattern + per-DAW routing — historically fiddly.*
@@ -334,14 +337,14 @@ Layer 5 ┘
 **Open / to revisit:**
 - Preset browser depth beyond the basics — how rich the categories/tag/search system gets (Phase 11, low coupling).
 - *(FX slots, reordering and dual-comp decided 2026-11-17 - see §7.1 and dev-log.md.)*
-- Analyzer FFT size/overlap/window; EQ band types and ranges.
+- *(Analyzer FFT size/overlap/window and EQ band types/ranges decided 2026-12-05 - see §7.2 and dev-log.md.)*
 - Sidechain: pass-through vs detection-only; kick-band-limited detection.
 - Export: user-selectable bit depth/sample rate; default tail-length cap.
 - Drag-onto-layer behaviour before Phase 13 exists (likely load-as-sample).
 - DC-blocker cutoff value. *(Keytrack reference note decided 2026-11-16: a settable Key Root parameter, default C3 / MIDI 60 — see dev-log.md.)*
 - Total reported latency / PDC consolidation as oversampling + lookahead are added.
 - Test-host list (which DAWs, which "strict" host) — finalize at first multi-host pass (~Phase 3) and confirm for AU in Phase 14.
-- CPU target + reference machine for performance gates.
+- CPU target + reference machine for performance gates. *(Partly decided 2026-12-05: the reference machine is the development Mac mini (Intel Core i5-8500B), and Phase 8 set the Output EQ's and analyzer's budgets - see dev-log.md. Later phases add their own.)*
 - macOS signing/notarization details (only at distribution, Phase 14).
 
 ---

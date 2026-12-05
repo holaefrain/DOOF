@@ -28,7 +28,7 @@ Each session gets an entry. Reference this alongside `project-reference.md` to u
 | 5 | Click layers | Complete | ✅ |
 | 6 | Sub tuning + phase tools | Complete | ✅ |
 | 7 | FX suite + routing matrix | Complete | ✅ |
-| 8 | EQ + spectral analyzer | Design settled; build not started | — |
+| 8 | EQ + spectral analyzer | Built and verified; awaiting the hands-on check in Live | ✅ (automated) |
 | 9 | Master limiter + output | Not started | — |
 | 10 | Triggering | Not started | — |
 | 11 | Preset bank, export/drag-out | Not started | — |
@@ -87,8 +87,15 @@ Decisions made *during build* that supplement or override `project-reference.md 
   - **Controls:** a strip of band buttons (one per band in use, showing type and on/off) and one editor row for the selected band; clicking a handle on the graph selects its band. Same pattern as the FX slot editor.
   - **CPU budget at eight bands:** typical use (bells and shelves, settings still) under 1% of one core at 48 kHz; worst case (8 bands, all 48 dB cuts, all gliding) under 3%. The analyzer lines from round 1 stand.
   - The verify thresholds from round 2 apply at every band count, plus a click-free count switch.
-- **2026-12-05 — Phase 8 EQ accuracy threshold revised (user's choice, after the prototype missed 1 dB):** the analog-matched design (impulse-invariant poles, numerator matched in magnitude at DC, the band frequency and Nyquist; cuts designed as the reciprocal of a boost, high shelves from the cut side, so the narrow feature always comes from exactly mapped poles) measured at 44.1 kHz, Q 0.1–4, ±18 dB against the analog curve to 20 kHz: bells within 0.85 dB set below 10 kHz and 1.75 dB set 10–16 kHz; shelves within 0.85 dB up to Q 1.4, 1.9 dB at Q 2, up to 5.5 dB at Q 4 set above 5 kHz. Cookbook biquads miss by 11–15 dB on the same grid. Pass thresholds are now: bells within 1 dB up to 10 kHz and 2 dB up to 16 kHz; shelves within 1 dB up to Q 1.4 and 2 dB at Q 2; Q 4 shelves measured and reported, not gated; every case closer than the cookbook design. Rejected: magnitude-matched poles (far worse), mapping the zeros exactly too (worse for bells), and an iterative fit recomputed on the audio thread (cost and risk for an uncertain gain).
+- **2026-12-05 — Phase 8 EQ accuracy threshold revised (user's choice, after the prototype missed 1 dB):** the analog-matched design (impulse-invariant poles; the numerator matched in magnitude at DC, the band frequency and a third point - Nyquist for bells, the shelf's own zero frequency for shelves, see below; cuts designed as the reciprocal of a boost, high shelves from the cut side, so the narrow feature always comes from exactly mapped poles) measured at 44.1 kHz, Q 0.1–4, ±18 dB against the analog curve to 20 kHz: bells within 0.85 dB set below 10 kHz and 1.75 dB set 10–16 kHz; shelves within 0.79 dB up to Q 1.4, 1.39 dB at Q 2, up to 4.96 dB at Q 4 set above 5 kHz. Cookbook biquads miss by up to 15 dB on the same grid. *Shelf matching changed in the build:* the prototype matched shelves at Nyquist too, and the unit test then found 132 resonant shelves worse than the cookbook, which the prototype's grid summary had hidden. Matching at the shelf's zero frequency instead (held below 0.9–1.0 × Nyquist, falling back to Nyquist, then the cookbook, where a fit can't be realised) puts every case closer than the cookbook and improved the figures above. Pass thresholds are now: bells within 1 dB up to 10 kHz and 2 dB up to 16 kHz; shelves within 1 dB up to Q 1.4 and 2 dB at Q 2; Q 4 shelves measured and reported, not gated; every case closer than the cookbook design. Rejected: magnitude-matched poles (far worse), mapping the zeros exactly too (worse for bells), and an iterative fit recomputed on the audio thread (cost and risk for an uncertain gain).
 - **2026-12-05 — Phase 8 build decisions** (shown to the user before the build, no objection): band changes glide over 20 ms like the FX controls; the graph draws the combined curve plus the selected band's own curve faintly; parameter IDs `eq.on` and `eq.bandN.on/type/freq/gain/q/slope` (permanent); the analyzer does no work while the EQ page is hidden or the editor is closed.
+- **2026-12-05 — Phase 8 decisions made in the build** (not put to the user, recorded so they can be revisited):
+  - The band count is the parameter `eq.bands` (choice 3/4/8, permanent), flagged not automatable, so it saves with the patch through the APVTS like everything else. 292 parameters in all.
+  - Frequency and Q are log-scaled (equal travel per octave). Gain has no step: a stepped range would land "0 dB" a rounding error away from 0, and only an exact 0 dB takes a bell or shelf out of the signal path.
+  - Double-clicking a handle resets what the handle edits (frequency, gain, Q); type and slope stay. The handle's right-click menu also switches the band on or off. The scroll wheel moves Q by about an octave per wheel notch.
+  - The analyzer taps the Output EQ's input and output before the master gain, so its levels are the mix's own; the master gain is the final trim. A hit is a note-on at its own sample, moved later by the FX latency, so a peak hold starts where the hit's audio leaves the FX.
+  - The analyzer's two switches save in state version 6 as `ANALYZER { inputTrace, peakHold }`, both on by default. An older preset loads with a flat EQ at 4 bands and both switches on.
+  - Analyzer internals: the queue holds 65,536 samples per channel (about 1.4 s at 48 kHz); when it is full the audio thread drops the whole span rather than wait. The live traces fall on wall-clock time, so they also fall when no audio arrives. Each display point shows the highest level in its span, a bin or a peak's interpolated top, so a narrow peak is never drawn short at any window width.
 - **2026-11-16 — Universal (Intel + Apple Silicon) build deferred until the product is finished** (Phase 14 release prep). Until then DOOF is built for the development Mac only, which is Intel x86_64; add `-DCMAKE_OSX_ARCHITECTURES="x86_64;arm64"` when the time comes.
 - **2026-11-16 — The company behind DOOF is 4Eternity.** `COMPANY_NAME` is `4Eternity` (the vendor hosts list DOOF under) and `BUNDLE_ID` is `com.4eternity.doof`. The manufacturer code stays `ECsy`: JUCE derives the VST3 class ID from the manufacturer and plugin codes, so changing either would orphan DOOF in every saved set, and hosts never display it. If it is ever to change to match the new name, it has to happen before DOOF is used in sets anyone cares about.
 
@@ -102,6 +109,81 @@ Decisions made *during build* that supplement or override `project-reference.md 
 ---
 
 ## Sessions
+
+---
+
+### Session 2026-12-05 — Phase 8
+
+**Goal:** Phase 8 — EQ + spectral analyzer (§3.8, §7.2).
+
+**Decisions put to the user** (three grilling rounds, then one threshold question; recorded in the decision log above):
+- an Output EQ of up to eight bands, used as 3, 4 or 8;
+- analog-matched bells and shelves;
+- an analyzer with output, input and per-hit peak-hold traces;
+- the verify thresholds and the CPU budget, fixed before the build;
+- the EQ accuracy threshold revised to the measured limits, after the prototype missed 1 dB.
+
+**Built (one commit per step, tests included):**
+1. **The Output EQ's design and engine** (`5e6e5f4`):
+   - Six band types, with analog-matched bells and shelves.
+   - Butterworth cuts at 12, 24 and 48 dB/oct, and a true notch.
+   - Double-precision filters.
+   - Click-free glides, fades and type changes.
+   - A flat EQ is skipped entirely, so it is bit-identical to no EQ.
+2. **The analyzer** (`b3e33c9`):
+   - `AnalyzerTap`, a lock-free queue that carries the EQ's input, its output and each hit off the audio thread.
+   - `Analyzer`, which does the FFTs on the message thread: Hann windows of 8192 points (doubled per sample-rate octave), a new frame every eighth of a window, the louder of left and right, and a peak hold rebuilt per hit from that hit's audio only.
+3. **The processor** (`afca6f2`):
+   - 50 parameters (292 in total).
+   - The EQ placed after the Master channel.
+   - The tap, with hits placed after the FX latency.
+   - State version 6.
+   - The FX module renamed 3-Band EQ.
+4. **The EQ page** (`332d6ea`):
+   - An EQ tab with the graph: traces, curve and handles.
+   - Band tiles, and the selected band's editor.
+   - Rendered to a PNG and checked by eye.
+5. **Verify** (`ca781d7`): §6's list end to end, including a counting `operator new` in the integration binary, so "never allocates" is measured rather than assumed.
+6. **Docs:** this entry, the user guide's EQ page section, §3.8/§6/§7.2/§8 updated, and `GLOSSARY.md` (started in the design session).
+
+**Issues found and fixed along the way:**
+1. **The plain analog-matched design missed the 1 dB target.**
+   - Cuts were far off, and resonant shelves missed at the top. Two alternatives were both worse: magnitude-matched poles, and mapping the zeros exactly.
+   - Designing every cut as the reciprocal of a boost fixed the bells.
+   - The user accepted the measured limits for shelves (decision log).
+2. **132 resonant shelves came out worse than the cookbook design.** The unit test caught this; the prototype's grid summary had hidden it. Matching the shelf at its own zero frequency fixed all 132 (decision log).
+3. **The pole radius lost precision at low frequencies.** It is now kept as a decay exponent and used through `expm1`, so a 20 Hz bell at 192 kHz lands within 0.01 dB.
+4. **Measurement, not code, twice, each traced before any threshold moved:**
+   - The click-free check first counted a level change as a click. It now compares against the larger of the two steady states.
+   - The analyzer's calibration read low frequencies up to 1% low. The live traces keep their loudest frame, and the frames where the test sine switched on spread energy below the peak. Calibration now measures a steady sine, with that onset allowed to fall away; the analyzer's behaviour is correct as it is.
+
+**Verify result (Phase 8 §6):**
+
+| §6 check | Result |
+|---|---|
+| Set a band, sweep a sine through it: the gain at the band frequency matches the control | ✅ Through the processor, every type and slope at 44.1, 48 and 96 kHz and at 3, 4 and 8 bands. The 150 points follow the design to under 0.001 dB. At the band frequency: bell +6.0, shelves half their gain, cuts −3.01 at every slope, notch below −40 dB. A 10% mistuning is caught. |
+| Feed a 1 kHz sine: the analyzer peak sits at 1 kHz at the right level | ✅ 1 kHz and 50 Hz at 0, −20 and −40 dBFS, 44.1 to 96 kHz, through the processor: within 0.29 dB and 0.29% (thresholds 0.5 dB, 1%) |
+| No audio-thread blocking with the analyzer active | ✅ Reader stalled: 20 s of audio, 897,024 samples dropped, worst block 0.24 ms of 10.7. Reader busy on another thread, in real time: nothing dropped, worst block 0.29 ms. 0 allocations on the audio thread in both. |
+| CPU within budget (Release, i5-8500B, 48 kHz) | ✅ EQ 0.21% of a core typical, 0.90% worst (8 bands of 48 dB cuts, all gliding); budgets 1% and 3%. Tap 0.003%. Analyzer 0.29 ms per frame; budget 2 ms. |
+| Flat Output EQ bit-identical to Phase 7 | ✅ Flat at 4 or 8 bands, analyzer running or not, a full kick through FX |
+
+The design-level checks in OutputEQTests:
+- **Gain at the band frequency:** within 0.1 dB at 44.1, 48 and 96 kHz, 15,450 settings.
+- **Against the analog curve to 20 kHz:** bells within 0.85 dB set to 10 kHz and 1.75 dB set to 16 kHz. Shelves within 0.79 dB up to Q 1.4 and 1.39 dB at Q 2; Q 4 reaches 4.96 dB (reported, not gated).
+- **Against the cookbook:** every case is closer; the cookbook misses by up to 15.05 dB.
+- **Stability:** no unstable design anywhere from 22.05 to 192 kHz.
+
+241 subtests across both binaries (129 + 112), 40 of them new, 0 failures, in Debug and Release. All targets build with zero compiler warnings.
+
+**Hands-on check, to do in Live:**
+- the EQ page's feel: handle dragging, the scroll wheel on Q, the right-click menu;
+- whether the traces' 40 dB/s fall reads well on real kicks (tuned by eye, per round 2);
+- whether the peak hold clears on each hit as expected;
+- CPU with the EQ page open.
+
+Phase 8 is marked complete only after that check.
+
+**Next steps:** the hands-on check; then Phase 9 — Master limiter + output.
 
 ---
 
