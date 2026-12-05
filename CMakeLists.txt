@@ -118,6 +118,8 @@ target_sources(DOOF
         src/FXPage.cpp            # the FX page: routing, channels, slot editor, macros
         src/OutputEQDesign.cpp    # the Output EQ's bands and analog-matched filter design (Phase 8)
         src/OutputEQ.cpp          # the Output EQ engine: up to eight bands, click-free changes
+        src/AnalyzerTap.cpp       # the analyzer's lock-free queue off the audio thread (Phase 8)
+        src/Analyzer.cpp          # the analyzer's FFTs and traces, on the message thread
 )
 
 # Compile-time definitions applied to the plugin target.
@@ -178,6 +180,9 @@ target_sources(DOOFTests
         tests/OutputEQTests.cpp  # Phase 8: the Output EQ's design and engine
         src/OutputEQDesign.cpp
         src/OutputEQ.cpp
+        tests/AnalyzerTests.cpp  # Phase 8: the analyzer's tap, calibration, traces and peak hold
+        src/AnalyzerTap.cpp
+        src/Analyzer.cpp
 )
 
 # Expose the src/ directory so tests can #include "SubVoice.h" without path prefixes.
@@ -243,6 +248,8 @@ target_sources(DOOFIntegrationTests
         src/FXPage.cpp
         src/OutputEQDesign.cpp
         src/OutputEQ.cpp
+        src/AnalyzerTap.cpp
+        src/Analyzer.cpp
 )
 
 target_include_directories(DOOFIntegrationTests PRIVATE src)
