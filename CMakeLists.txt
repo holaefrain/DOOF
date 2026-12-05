@@ -116,6 +116,8 @@ target_sources(DOOF
         src/FXEngine.cpp          # slots, inserts, route alignment, master (§7.1)
         src/MacroAssignments.cpp  # the four macros' assignments + their audio-thread snapshot
         src/FXPage.cpp            # the FX page: routing, channels, slot editor, macros
+        src/OutputEQDesign.cpp    # the Output EQ's bands and analog-matched filter design (Phase 8)
+        src/OutputEQ.cpp          # the Output EQ engine: up to eight bands, click-free changes
 )
 
 # Compile-time definitions applied to the plugin target.
@@ -173,6 +175,9 @@ target_sources(DOOFTests
         src/FXTime.cpp
         src/FXEngine.cpp
         src/MacroAssignments.cpp
+        tests/OutputEQTests.cpp  # Phase 8: the Output EQ's design and engine
+        src/OutputEQDesign.cpp
+        src/OutputEQ.cpp
 )
 
 # Expose the src/ directory so tests can #include "SubVoice.h" without path prefixes.
@@ -236,6 +241,8 @@ target_sources(DOOFIntegrationTests
         src/FXEngine.cpp
         src/MacroAssignments.cpp
         src/FXPage.cpp
+        src/OutputEQDesign.cpp
+        src/OutputEQ.cpp
 )
 
 target_include_directories(DOOFIntegrationTests PRIVATE src)
