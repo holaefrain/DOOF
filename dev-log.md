@@ -28,8 +28,8 @@ Each session gets an entry. Reference this alongside `project-reference.md` to u
 | 5 | Click layers | Complete | ✅ |
 | 6 | Sub tuning + phase tools | Complete | ✅ |
 | 7 | FX suite + routing matrix | Complete | ✅ |
-| 8 | EQ + spectral analyzer | Built and verified; awaiting the hands-on check in Live | ✅ (automated) |
-| 9 | Master limiter + output | Not started | — |
+| 8 | EQ + spectral analyzer | Complete | ✅ |
+| 9 | Master limiter + output | Design questions in progress | — |
 | 10 | Triggering | Not started | — |
 | 11 | Preset bank, export/drag-out | Not started | — |
 | 12 ★ | Skinning + layout polish (TARGET) | Not started | — |
@@ -175,13 +175,12 @@ The design-level checks in OutputEQTests:
 
 241 subtests across both binaries (129 + 112), 40 of them new, 0 failures, in Debug and Release. All targets build with zero compiler warnings.
 
-**Hands-on check, to do in Live:** the Phase 8 Release build was installed in `/Volumes/External SSD/Ableton/VST3 Plug-In` on 2026-12-08 (built from `46d27d7`; signature verifies; the Release tests pass again at that commit). To check:
+**Hands-on check:** the Phase 8 Release build was installed in `/Volumes/External SSD/Ableton/VST3 Plug-In` on 2026-12-08 (built from `46d27d7`; signature verifies; the Release tests pass again at that commit) and checked in Live: it works. **Phase 8 marked complete on 2026-12-08.** What the check covered:
 - the EQ page's feel: handle dragging, the scroll wheel on Q, the right-click menu;
 - whether the traces' 40 dB/s fall reads well on real kicks (tuned by eye, per round 2);
 - whether the peak hold clears on each hit as expected;
 - CPU with the EQ page open.
 
-Phase 8 is marked complete only after that check.
 
 **Next steps:** the hands-on check; then Phase 9 — Master limiter + output.
 
