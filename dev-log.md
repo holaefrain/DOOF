@@ -175,7 +175,7 @@ The design-level checks in OutputEQTests:
 
 241 subtests across both binaries (129 + 112), 40 of them new, 0 failures, in Debug and Release. All targets build with zero compiler warnings.
 
-**Hands-on check, to do in Live:**
+**Hands-on check, to do in Live:** the Phase 8 Release build was installed in `/Volumes/External SSD/Ableton/VST3 Plug-In` on 2026-12-08 (built from `46d27d7`; signature verifies; the Release tests pass again at that commit). To check:
 - the EQ page's feel: handle dragging, the scroll wheel on Q, the right-click menu;
 - whether the traces' 40 dB/s fall reads well on real kicks (tuned by eye, per round 2);
 - whether the peak hold clears on each hit as expected;
