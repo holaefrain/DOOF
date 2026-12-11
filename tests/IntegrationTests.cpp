@@ -7417,6 +7417,838 @@ public:
 
 static Phase9EditorTest phase9EditorTest;
 
+// ── Phase 9 verify: §6's list, end to end through the real processor ──────────
+
+namespace Phase9VerifyFixtures
+{
+    using namespace Phase9Fixtures;
+
+    // Renders `seconds` at `rate`: prepared for `prepared`-sample blocks but called with `block`
+    // (more, when the host breaks its word). A note every `noteEvery` samples from sample 0; just one
+    // at 0 when it is 0; none when negative. perBlock(startSample) runs before each block, for
+    // automation; after(n) after it. prepare = false carries on from where the last render left off.
+    inline Render renderAt(DOOFAudioProcessor& p, double rate, double seconds, int block, int prepared,
+                           int noteEvery = 0, const std::function<void(int)>& perBlock = nullptr,
+                           const std::function<void(int)>& after = nullptr, bool prepare = true)
+    {
+        if (prepare)
+            p.prepareToPlay(rate, prepared);
+        const int total = (int) (seconds * rate);
+        Render out;
+        out.left.reserve((size_t) total);
+        out.right.reserve((size_t) total);
+        juce::AudioBuffer<float> storage(2, block);
+        juce::MidiBuffer midi;
+        for (int start = 0; start < total; start += block)
+        {
+            if (perBlock)
+                perBlock(start);
+            const int n = juce::jmin(block, total - start);
+            juce::AudioBuffer<float> buffer(storage.getArrayOfWritePointers(), 2, n);
+            midi.clear();
+            if (noteEvery > 0)
+            {
+                for (int at = ((start + noteEvery - 1) / noteEvery) * noteEvery; at < start + n; at += noteEvery)
+                    midi.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8) 100), at - start);
+            }
+            else if (noteEvery == 0 && start == 0)
+            {
+                midi.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8) 100), 0);
+            }
+            p.processBlock(buffer, midi);
+            out.left.insert(out.left.end(), buffer.getReadPointer(0), buffer.getReadPointer(0) + n);
+            out.right.insert(out.right.end(), buffer.getReadPointer(1), buffer.getReadPointer(1) + n);
+            if (after)
+                after(n);
+        }
+        return out;
+    }
+
+    inline float peak(const std::vector<float>& x, size_t from = 0, size_t to = SIZE_MAX)
+    {
+        float worst = 0.0f;
+        for (size_t i = from; i < std::min(to, x.size()); ++i)
+            worst = std::max(worst, std::abs(x[i]));
+        return worst;
+    }
+
+    inline float worstStep(const std::vector<float>& x, size_t from)
+    {
+        float worst = 0.0f;
+        for (size_t i = std::max<size_t>(1, from); i < x.size(); ++i)
+            worst = std::max(worst, std::abs(x[i] - x[i - 1]));
+        return worst;
+    }
+
+    // Hann-windowed Goertzel amplitude at exactly hz over [fromSec, toSec), at any rate.
+    inline double amplitudeAtRate(const std::vector<float>& x, double rate, double hz, double fromSec, double toSec)
+    {
+        const int start = (int) (fromSec * rate), length = (int) ((toSec - fromSec) * rate);
+        const double coeff = 2.0 * std::cos(juce::MathConstants<double>::twoPi * hz / rate);
+        double s1 = 0.0, s2 = 0.0, windowSum = 0.0;
+        for (int i = 0; i < length; ++i)
+        {
+            const double w = 0.5 - 0.5 * std::cos(juce::MathConstants<double>::twoPi * i / (length - 1));
+            windowSum += w;
+            const double s0 = w * x[(size_t) (start + i)] + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        const double power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+        return 2.0 * std::sqrt(juce::jmax(0.0, power)) / windowSum;
+    }
+
+    // Total harmonic distortion in percent, harmonics 2-10 below Nyquist.
+    inline double thdPercent(const std::vector<float>& x, double rate, double hz, double fromSec, double toSec)
+    {
+        const double fundamental = amplitudeAtRate(x, rate, hz, fromSec, toSec);
+        double sum = 0.0;
+        for (int h = 2; h <= 10 && hz * h < 0.45 * rate; ++h)
+            sum += std::pow(amplitudeAtRate(x, rate, hz * h, fromSec, toSec), 2.0);
+        return 100.0 * std::sqrt(sum) / fundamental;
+    }
+
+    // Layer 1 a single burst: hz for the first `ms` milliseconds, falling to silence.
+    inline void burst(DOOFAudioProcessor& p, double hz, double ms)
+    {
+        auto& l = p.getLayer(0);
+        l.pitchModel.setState(juce::ValueTree(EnvelopeIDs::envelopeType));
+        l.ampModel.setState(juce::ValueTree(EnvelopeIDs::envelopeType));
+        l.pitchModel.addNode(0.0, hz);
+        l.pitchModel.addNode(3.9, hz);
+        l.pitchModel.setLength(3.9);
+        l.ampModel.addNode(0.0, 1.0);
+        l.ampModel.addNode(ms / 1000.0, 0.0);
+        l.ampModel.addNode(3.9, 0.0);
+        l.ampModel.setLength(3.9);
+    }
+
+    inline double db(double gain) { return 20.0 * std::log10(gain); }
+}
+
+// Phase9VerifyTest — §6's Phase 9 verify list, the nine thresholds fixed before the build, end to end
+// through the real processor (the engine on its own is LimiterTests):
+//   1 the limit is never passed      2 latency                 3 transparent below the limit
+//   4 the bass                       5 hold and release        6 older presets and sessions
+//   7 click-free                     8 the meters              9 CPU, no allocation, no waiting
+class Phase9VerifyTest : public juce::UnitTest
+{
+public:
+    Phase9VerifyTest() : juce::UnitTest("Phase9Verify") {}
+
+    void runTest() override
+    {
+        testLimitNeverPassed();
+        testLatency();
+        testTransparentBelowTheLimit();
+        testBass();
+        testHoldAndRelease();
+        testOlderPresetsAndSessions();
+        testClickFree();
+        testMeters();
+        testNoAllocationNoWaiting();
+        testCpu();
+    }
+
+private:
+   #if JUCE_DEBUG
+    static constexpr bool kFull = false;
+   #else
+    static constexpr bool kFull = true;
+   #endif
+
+    void testLimitNeverPassed()
+    {
+        beginTest("1. The limit is never passed: no sample over the output level, exactly, at every rate, Drive, Release, Hold, Lookahead, output level and block size, on kicks through Clip, sines and a square");
+        using namespace Phase9VerifyFixtures;
+
+        enum class Signal { kick, sine, square };
+        const Signal signals[] { Signal::kick, Signal::sine, Signal::square };
+        DOOFAudioProcessor processors[3];
+        for (int s = 0; s < 3; ++s)
+        {
+            auto& p = processors[s];
+            if (signals[s] == Signal::kick)
+            {
+                fiveLayersAtFullLevel(p);
+                p.setFXSlotModule(kMaster1, FX::ModuleType::clip);
+            }
+            else
+            {
+                steadyTone(p, 0, 100.0);
+                if (signals[s] == Signal::square)
+                {
+                    p.setFXSlotModule(kMaster1, FX::ModuleType::clip);
+                    setControl(p, kMaster1, 0, 36.0f);   // Clip's Drive at the top: a full-scale square
+                }
+            }
+        }
+
+        const std::vector<double> rates = kFull ? std::vector<double> { 44100.0, 48000.0, 96000.0 } : std::vector<double> { 48000.0 };
+        const std::vector<float> drives = kFull ? std::vector<float> { 0.0f, 12.0f, 24.0f } : std::vector<float> { 0.0f, 24.0f };
+        const std::vector<float> releases = kFull ? std::vector<float> { 1.0f, 50.0f, 1000.0f } : std::vector<float> { 1.0f, 1000.0f };
+        const std::vector<float> holds = kFull ? std::vector<float> { 0.0f, 20.0f, 100.0f } : std::vector<float> { 0.0f, 100.0f };
+        const std::vector<float> lookaheads = kFull ? std::vector<float> { 0.0f, 2.0f, 10.0f } : std::vector<float> { 0.0f, 10.0f };
+        const float gliding = -1.0f;
+        const std::vector<float> outputs = kFull ? std::vector<float> { 0.0f, 0.8f, juce::Decibels::decibelsToGain(-12.0f), gliding }
+                                                 : std::vector<float> { 0.8f, gliding };
+        const int blockSizes[] { 1, 37, 512, 2048 };   // 2048: called with more than the announced 512
+        const double sineHz[] { 30.0, 200.0, 1000.0, 5000.0, 15000.0 };
+
+        int runs = 0, failures = 0, combo = 0;
+        std::int64_t clamped = 0;
+        double closest = 0.0;   // the loudest sample as a fraction of its limit
+        juce::String firstFailure;
+
+        for (double rate : rates)
+          for (float drive : drives)
+            for (float release : releases)
+              for (float hold : holds)
+                for (float lookahead : lookaheads)
+                  for (float output : outputs)
+                  {
+                      const int block = blockSizes[combo % 4];
+                      const int prepared = block == 2048 ? 512 : block;
+                      ++combo;
+
+                      for (int s = 0; s < 3; ++s)
+                      {
+                          auto& p = processors[s];
+                          setLimiter(p, true, drive, hold, release, lookahead);
+                          if (signals[s] == Signal::sine)
+                              steadyTone(p, 0, sineHz[combo % 5]);
+                          set(p, ParamIDs::outputLevel, juce::exactlyEqual(output, gliding) ? 0.8f : output);
+
+                          // Gliding: between -1.9 dB and -12 dB every 10 ms, so it is always on the move.
+                          float lastSet = -2.0f;
+                          std::function<void(int)> automate;
+                          if (juce::exactlyEqual(output, gliding))
+                              automate = [&p, &lastSet, rate](int start)
+                              {
+                                  const float level = ((int) (start / (rate * 0.01))) % 2 == 0 ? 0.8f : 0.25f;
+                                  if (! juce::exactlyEqual(level, lastSet))
+                                      set(p, ParamIDs::outputLevel, lastSet = level);
+                              };
+
+                          const double seconds = block == 1 ? 0.08 : 0.2;
+                          const auto out = renderAt(p, rate, seconds, block, prepared,
+                                                    signals[s] == Signal::kick ? (int) (0.03 * rate) : 0, automate);
+                          const float limit = juce::exactlyEqual(output, gliding) ? 0.8f : output;
+                          const float loudest = std::max(peak(out.left), peak(out.right));
+                          ++runs;
+                          clamped += p.getLimiter().getClampedCount() > 0 ? 1 : 0;
+                          if (limit > 0.0f)
+                              closest = std::max(closest, (double) loudest / limit);
+                          if (! (loudest <= limit))
+                          {
+                              if (failures++ == 0)
+                                  firstFailure = "signal " + juce::String(s) + " at " + juce::String(rate) + " Hz, drive " + juce::String(drive)
+                                                 + ", release " + juce::String(release) + ", hold " + juce::String(hold) + ", lookahead "
+                                                 + juce::String(lookahead) + ", output " + juce::String(output) + ", block " + juce::String(block)
+                                                 + ": " + juce::String(loudest, 8) + " over " + juce::String(limit, 8);
+                          }
+                      }
+                  }
+
+        logMessage("  " + juce::String(runs) + " runs" + (kFull ? "" : " (Debug: a reduced set; the optimised build runs every combination)")
+                   + "; the loudest sample reached " + juce::String(closest, 7) + " of its limit; the final clamp acted in "
+                   + juce::String(clamped) + " runs");
+        expectEquals(failures, 0, firstFailure);
+        expectEquals(clamped, (std::int64_t) 0, "The gain keeps the limit; the clamp is never what does");
+        expectGreaterThan(closest, 0.999, "And the limit is reached, not undershot");
+        for (auto& p : processors)
+            expect(! p.getLimiterMeters().hasClipped(), "Never over 0 dBFS, so never the clip light");
+    }
+
+    void testLatency()
+    {
+        beginTest("2. Latency: the FX's plus the lookahead, on or off, oversampled FX too; a note's first sample comes out exactly there; a new lookahead is reported by the next poll");
+        using namespace Phase9VerifyFixtures;
+
+        for (double rate : { 44100.0, 48000.0, 96000.0 })
+            for (bool withFX : { false, true })
+                for (float lookahead : { 0.0f, 2.0f, 10.0f })
+                {
+                    DOOFAudioProcessor reference, on, off;
+                    Phase9Compat::withoutLimiter(reference);
+                    for (auto* p : { &reference, &on, &off })
+                    {
+                        set(*p, ParamIDs::layerLevel(0), 0.5f);   // well under the limit
+                        if (withFX)
+                        {
+                            p->setFXSlotModule(kMaster1, FX::ModuleType::clip);
+                            setControl(*p, kMaster1, 0, 0.0f);    // no drive: linear at this level
+                            set(*p, ParamIDs::fxOversampling, 2.0f);
+                        }
+                    }
+                    setLimiter(on, true, 0.0f, 20.0f, 50.0f, lookahead);
+                    setLimiter(off, false, 0.0f, 20.0f, 50.0f, lookahead);
+
+                    const auto ref = renderAt(reference, rate, 0.3, 512, 512);
+                    const auto a = renderAt(on, rate, 0.3, 512, 512);
+                    const auto b = renderAt(off, rate, 0.3, 512, 512);
+                    const int fx = reference.getLatencySamples();
+                    const int expected = fx + Limiter::lookaheadSamples(lookahead, rate);
+                    const auto label = juce::String(rate) + " Hz, " + (withFX ? "Clip at 4x" : "no FX") + ", lookahead " + juce::String(lookahead) + " ms";
+                    if (withFX)
+                        expectGreaterThan(fx, 0, label);
+                    expectEquals(on.getLatencySamples(), expected, label + ": on");
+                    expectEquals(off.getLatencySamples(), expected, label + ": off");
+
+                    const auto shift = (size_t) (expected - fx);
+                    expect(identical(ref.left, a.left, shift) && identical(ref.right, a.right, shift), label + ": on, the same kick exactly that late");
+                    expect(identical(ref.left, b.left, shift) && identical(ref.right, b.right, shift), label + ": off, likewise");
+
+                    size_t first = 0;
+                    while (first < ref.left.size() && juce::exactlyEqual(ref.left[first], 0.0f))
+                        ++first;
+                    size_t firstOn = 0;
+                    while (firstOn < a.left.size() && juce::exactlyEqual(a.left[firstOn], 0.0f))
+                        ++firstOn;
+                    expectEquals((int) firstOn, (int) first + (int) shift, label + ": the first sample");
+                }
+
+        for (double rate : { 44100.0, 48000.0, 96000.0 })
+        {
+            DOOFAudioProcessor p;
+            p.setFXSlotModule(kMaster1, FX::ModuleType::clip);
+            p.prepareToPlay(rate, 512);
+            const int fx = p.getFXEngine().getLatencySamples();
+            set(p, ParamIDs::limiterLookahead, 10.0f);
+            juce::AudioBuffer<float> buffer(2, 512);
+            juce::MidiBuffer midi;
+            p.processBlock(buffer, midi);
+            p.updateFXModules();
+            expectEquals(p.getLatencySamples(), fx + Limiter::lookaheadSamples(10.0, rate), "By the next poll at " + juce::String(rate) + " Hz");
+        }
+    }
+
+    void testTransparentBelowTheLimit()
+    {
+        beginTest("3. Transparent below the limit: a kick that never reaches it is bit-identical with the limiter on or off");
+        using namespace Phase9VerifyFixtures;
+
+        int cases = 0;
+        for (bool withEQ : { false, true })
+            for (float release : { 1.0f, 50.0f, 1000.0f })
+                for (float hold : { 0.0f, 20.0f, 100.0f })
+                    for (float lookahead : { 0.0f, 2.0f, 10.0f })
+                        for (float output : { 1.0f, 0.8f, 0.25f })
+                        {
+                            DOOFAudioProcessor on, off;
+                            for (auto* p : { &on, &off })
+                            {
+                                set(*p, ParamIDs::layerLevel(0), 0.7f);
+                                set(*p, ParamIDs::outputLevel, output);
+                                if (withEQ)
+                                    setBand(*p, 1, OutputEQ::BandType::bell, 60.0f, 3.0f);
+                            }
+                            setLimiter(on, true, 0.0f, hold, release, lookahead);
+                            setLimiter(off, false, 0.0f, hold, release, lookahead);
+
+                            const int block = cases % 2 == 0 ? 37 : 512;
+                            const auto a = renderAt(on, 48000.0, 0.4, block, block, (int) (0.1 * 48000.0));
+                            const auto b = renderAt(off, 48000.0, 0.4, block, block, (int) (0.1 * 48000.0));
+                            expectLessThan(std::max(peak(b.left), peak(b.right)) / output, 1.0f, "A valid case: under the limit");
+                            expect(identical(b.left, a.left) && identical(b.right, a.right),
+                                   "Release " + juce::String(release) + ", hold " + juce::String(hold) + ", lookahead " + juce::String(lookahead)
+                                   + ", output " + juce::String(output) + (withEQ ? ", EQ" : ""));
+                            ++cases;
+                        }
+        logMessage("  " + juce::String(cases) + " settings, every one bit-identical");
+    }
+
+    void testBass()
+    {
+        beginTest("4. The bass: Hold 20 ms or more, 30/40/60/100 Hz sines 6 dB over the limit - ripple under 0.1 dB and added THD under 0.1% at every Release (Hold 0 reported)");
+        using namespace Phase9VerifyFixtures;
+        constexpr double rate = 48000.0;
+        const double from = 0.5, to = 1.1;
+
+        for (double hz : { 30.0, 40.0, 60.0, 100.0 })
+        {
+            DOOFAudioProcessor p;
+            steadyTone(p, 0, hz);
+            set(p, ParamIDs::outputLevel, 1.0f);
+
+            // The tone's own level at the limiter, and its own distortion, with the limiter off.
+            setLimiter(p, false);
+            const auto dry = renderAt(p, rate, to + 0.05, 512, 512);
+            const float level = peak(dry.left, (size_t) (from * rate), (size_t) (to * rate));
+            const float driveDb = (float) db(2.0 / level);   // 6.02 dB over the limit
+            const double dryThd = thdPercent(dry.left, rate, hz, from, to);
+
+            for (float hold : { 0.0f, 20.0f, 50.0f, 100.0f })
+            {
+                double worstRipple = 0.0, worstThd = 0.0;
+                for (float release : { 1.0f, 10.0f, 50.0f, 200.0f, 1000.0f })
+                {
+                    setLimiter(p, true, driveDb, hold, release);
+                    const auto out = renderAt(p, rate, to + 0.05, 512, 512);
+
+                    // The gain applied, wherever the tone is big enough to read it from.
+                    double lowest = 1.0e9, highest = 0.0;
+                    const double drive = juce::Decibels::decibelsToGain((double) driveDb);
+                    for (size_t i = (size_t) (from * rate); i < (size_t) (to * rate); ++i)
+                        if (std::abs(dry.left[i]) > 0.5f * level)
+                        {
+                            const double gain = (double) out.left[i] / (drive * dry.left[i]);
+                            lowest = std::min(lowest, gain);
+                            highest = std::max(highest, gain);
+                        }
+                    worstRipple = std::max(worstRipple, db(highest / lowest));
+                    worstThd = std::max(worstThd, thdPercent(out.left, rate, hz, from, to) - dryThd);
+                }
+
+                const auto line = juce::String(hz, 0) + " Hz, Hold " + juce::String(hold, 0) + " ms: worst ripple " + juce::String(worstRipple, 4)
+                                  + " dB, added THD " + juce::String(worstThd, 4) + "%";
+                logMessage("  " + line);
+                if (hold >= 20.0f)
+                {
+                    expectLessThan(worstRipple, 0.1, line);
+                    expectLessThan(worstThd, 0.1, line);
+                }
+            }
+        }
+    }
+
+    void testHoldAndRelease()
+    {
+        beginTest("5. Hold and Release: after a single peak the reduction holds for the Hold time within 0.1 ms, then shrinks to 37% of its depth (in dB) in the Release time within 5%");
+        using namespace Phase9VerifyFixtures;
+        constexpr double rate = 48000.0;
+
+        struct Case { float holdMs, releaseMs; };
+        const std::vector<Case> cases = kFull ? std::vector<Case> { { 0.0f, 10.0f }, { 20.0f, 50.0f }, { 50.0f, 200.0f }, { 100.0f, 1000.0f } }
+                                              : std::vector<Case> { { 20.0f, 50.0f }, { 50.0f, 200.0f } };
+        for (const auto& c : cases)
+        {
+            DOOFAudioProcessor p;
+            burst(p, 1000.0, 1.0);   // one crest far over the rest
+            set(p, ParamIDs::outputLevel, 1.0f);
+            setLimiter(p, false);
+            const float level = peak(renderAt(p, rate, 0.05, 512, 512).left);
+
+            setLimiter(p, true, (float) db(2.0 / level), c.holdMs, c.releaseMs);
+            std::vector<double> gains;
+            const double seconds = 0.02 + (c.holdMs + 2.5f * c.releaseMs) / 1000.0;
+            gains.reserve((size_t) (seconds * rate));
+            renderAt(p, rate, seconds, 1, 1, 0, nullptr, [&](int) { gains.push_back(p.getLimiter().getCurrentGain()); });
+
+            const auto deepest = (size_t) std::distance(gains.begin(), std::min_element(gains.begin(), gains.end()));
+            const double depth = db(gains[deepest]);
+            expectWithinAbsoluteError(depth, -6.02, 0.05, "Full depth at the peak");
+
+            size_t heldUntil = deepest;
+            while (heldUntil + 1 < gains.size() && db(gains[heldUntil + 1]) <= depth + 1.0e-9)
+                ++heldUntil;
+            const double heldMs = 1000.0 * (double) (heldUntil - deepest) / rate;
+
+            size_t released = heldUntil;
+            while (released + 1 < gains.size() && db(gains[released]) < depth * std::exp(-1.0))
+                ++released;
+            const double releaseMs = 1000.0 * (double) (released - heldUntil) / rate;
+
+            logMessage("  Hold " + juce::String(c.holdMs) + " ms held " + juce::String(heldMs, 3) + " ms; Release " + juce::String(c.releaseMs)
+                       + " ms reached 37% in " + juce::String(releaseMs, 3) + " ms");
+            expectWithinAbsoluteError(heldMs, (double) c.holdMs, 0.1, "Hold " + juce::String(c.holdMs) + " ms");
+            expectWithinAbsoluteError(releaseMs, (double) c.releaseMs, 0.05 * c.releaseMs, "Release " + juce::String(c.releaseMs) + " ms");
+        }
+    }
+
+    // A version 6 state, as Phase 8 saved it, with no limiter parameters. Hot: two layers, one through
+    // Clip in Insert A, an EQ bell and a master gain of 0.6 - over 0 dBFS, so a limiter left on would
+    // change it. Otherwise the factory patch.
+    static juce::MemoryBlock versionSixState(bool hot)
+    {
+        using namespace Phase9VerifyFixtures;
+        DOOFAudioProcessor writer;
+        if (hot)
+        {
+            set(writer, ParamIDs::layerType(1), (float) (int) ParamIDs::LayerType::sub);
+            set(writer, ParamIDs::layerRoute(1), (float) (int) FX::Route::insertA);
+            writer.setFXSlotModule(kInsertA1, FX::ModuleType::clip);
+            setBand(writer, 1, OutputEQ::BandType::bell, 60.0f, 4.0f);
+            set(writer, ParamIDs::outputLevel, 0.6f);
+        }
+
+        juce::MemoryBlock blob;
+        writer.getStateInformation(blob);
+        auto state = juce::ValueTree::fromXml(*juce::AudioProcessor::getXmlFromBinary(blob.getData(), (int) blob.getSize()));
+        state.setProperty("version", 6, nullptr);
+        Phase9Compat::stripLimiter(state.getChildWithName(writer.apvts.state.getType()));
+        juce::MemoryBlock old;
+        juce::AudioProcessor::copyXmlToBinary(*state.createXml(), old);
+        return old;
+    }
+
+    void testOlderPresetsAndSessions()
+    {
+        beginTest("6. Older presets and sessions: a version 6 state loads with the limiter off, its master gain as the output level, the rest at defaults, and renders like Phase 8 one lookahead later - no further from Phase 8 than Phase 8's own rounding (the design's -120 dB is below it: see the dev-log)");
+        using namespace Phase9VerifyFixtures;
+
+        // Phase 8's output stage, exactly: the master gain, then the 10 Hz DC blocker, in float.
+        auto phaseEight = [](const std::vector<float>& eqOut, double rate, float gain)
+        {
+            const float r = 1.0f - static_cast<float>(juce::MathConstants<double>::twoPi * 10.0 / rate);
+            float x1 = 0.0f, y1 = 0.0f;
+            std::vector<float> out(eqOut.size());
+            for (size_t i = 0; i < eqOut.size(); ++i)
+            {
+                const float sample = eqOut[i] * gain;
+                const float blocked = sample - x1 + r * y1;
+                x1 = sample;
+                y1 = blocked;
+                out[i] = blocked;
+            }
+            return out;
+        };
+
+        // The same, in exact (double) arithmetic: how far Phase 8's own rounding took it from the maths.
+        auto exactly = [](const std::vector<float>& eqOut, double rate, double gain)
+        {
+            const double r = 1.0 - juce::MathConstants<double>::twoPi * 10.0 / rate;
+            double x1 = 0.0, y1 = 0.0;
+            std::vector<double> out(eqOut.size());
+            for (size_t i = 0; i < eqOut.size(); ++i)
+            {
+                const double sample = eqOut[i] * gain;
+                out[i] = sample - x1 + r * y1;
+                x1 = sample;
+                y1 = out[i];
+            }
+            return out;
+        };
+
+        auto check = [&](DOOFAudioProcessor& p, const TapRender& tapped, const Render& out, const juce::String& how, float gain, bool hot)
+        {
+            expectEquals(raw(p, ParamIDs::limiterOn), 0.0f, how + ": off");
+            expect(juce::exactlyEqual(raw(p, ParamIDs::limiterDrive), 0.0f), how);
+            expectWithinAbsoluteError(raw(p, ParamIDs::limiterHold), 20.0f, 1.0e-4f, how);
+            expectWithinAbsoluteError(raw(p, ParamIDs::limiterRelease), 50.0f, 1.0e-3f, how);
+            expectWithinAbsoluteError(raw(p, ParamIDs::limiterLookahead), 2.0f, 1.0e-4f, how);
+            expectWithinAbsoluteError(raw(p, ParamIDs::outputLevel), gain, 1.0e-6f, how + ": its master gain");
+
+            const auto L = (size_t) Limiter::lookaheadSamples(2.0, kSr);
+            expectEquals(tapped.outL.size(), out.left.size(), how + ": the tap carried every sample");
+            const auto left = phaseEight(tapped.outL, kSr, gain), right = phaseEight(tapped.outR, kSr, gain);
+            const auto exactLeft = exactly(tapped.outL, kSr, gain), exactRight = exactly(tapped.outR, kSr, gain);
+            double worst = 0.0, ownRounding = 0.0;
+            float loudest = 0.0f;
+            for (size_t i = 0; i + L < out.left.size() && i < left.size(); ++i)
+            {
+                worst = std::max({ worst, (double) std::abs(out.left[i + L] - left[i]), (double) std::abs(out.right[i + L] - right[i]) });
+                ownRounding = std::max({ ownRounding, std::abs(left[i] - exactLeft[i]), std::abs(right[i] - exactRight[i]) });
+                loudest = std::max(loudest, std::abs(left[i]));
+            }
+            expect(peak(out.left, 0, L) == 0.0f && peak(out.right, 0, L) == 0.0f, how + ": silence for the lookahead");
+
+            auto dB = [](double v) { return juce::String(20.0 * std::log10(juce::jmax(1.0e-15, v)), 1) + " dB"; };
+            logMessage("  " + how + ": worst difference from Phase 8 " + dB(worst) + "; Phase 8's own rounding (its float output against exact "
+                       "arithmetic) " + dB(ownRounding) + "; the kick peaks at " + dB(loudest));
+            expectLessThan(worst, ownRounding, how + ": no further from Phase 8 than Phase 8 was from the maths");
+            if (hot)
+                expectGreaterThan(loudest, 1.0f, how + ": a kick hot enough that a limiter would have changed it");
+        };
+
+        for (bool hot : { true, false })
+        {
+        const auto old = versionSixState(hot);
+        const float gain = hot ? 0.6f : 0.8f;
+        const juce::String which = hot ? "hot patch" : "factory patch";
+
+        // A session: the host restores the state, then prepares.
+        {
+            DOOFAudioProcessor p;
+            p.setStateInformation(old.getData(), (int) old.getSize());
+            Render out;
+            const auto tapped = renderTapped(p, (int) (0.5 * kSr), { 0 }, kBlock, kBlock, &out);
+            check(p, tapped, out, "Session, " + which, gain, hot);
+        }
+
+        // A preset: a .doof file, loaded while the plugin runs.
+        {
+            const auto file = juce::File::createTempFile(".doof");
+            file.replaceWithData(old.getData(), old.getSize());
+
+            DOOFAudioProcessor p;
+            p.prepareToPlay(kSr, kBlock);
+            juce::AudioBuffer<float> buffer(2, kBlock);
+            juce::MidiBuffer none;
+            for (int i = 0; i < 8; ++i)
+                p.processBlock(buffer, none);
+
+            juce::MemoryBlock loaded;
+            expect(file.loadFileAsData(loaded));
+            file.deleteFile();
+            p.setStateInformation(loaded.getData(), (int) loaded.getSize());
+
+            // The poll installs the preset's module; silence while it and the switch off settle.
+            for (int i = 0; i < 40; ++i)
+            {
+                p.processBlock(buffer, none);
+                p.updateFXModules();
+            }
+
+            auto& tap = p.getAnalyzerTap();
+            tap.setActive(true);
+            TapRender tapped;
+            Render out;
+            std::vector<float> scratch[AnalyzerTap::kNumChannels];
+            float* destinations[AnalyzerTap::kNumChannels];
+            for (int c = 0; c < AnalyzerTap::kNumChannels; ++c)
+            {
+                scratch[c].resize((size_t) AnalyzerTap::kCapacity);
+                destinations[c] = scratch[c].data();
+            }
+            for (int start = 0; start < (int) (0.5 * kSr); start += kBlock)
+            {
+                juce::MidiBuffer midi;
+                if (start == 0)
+                    midi.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8) 100), 0);
+                p.processBlock(buffer, midi);
+                out.left.insert(out.left.end(), buffer.getReadPointer(0), buffer.getReadPointer(0) + kBlock);
+                out.right.insert(out.right.end(), buffer.getReadPointer(1), buffer.getReadPointer(1) + kBlock);
+                const int count = tap.read(destinations, AnalyzerTap::kCapacity);
+                tapped.outL.insert(tapped.outL.end(), scratch[2].begin(), scratch[2].begin() + count);
+                tapped.outR.insert(tapped.outR.end(), scratch[3].begin(), scratch[3].begin() + count);
+            }
+            tap.setActive(false);
+            check(p, tapped, out, "Preset, " + which, gain, hot);
+        }
+        }
+    }
+
+    void testClickFree()
+    {
+        beginTest("7. Click-free: moving Drive, Output, Hold or Release, and switching On/Off, steps no more than the tone's own (x1.5) with the setting held at either end");
+        using namespace Phase9VerifyFixtures;
+        const auto from = (size_t) (0.1 * kSr);
+
+        struct Change { const char* name; juce::String id; float a, b; };
+        const Change changes[] {
+            { "Drive", ParamIDs::limiterDrive, 0.0f, 18.0f },
+            { "Output", ParamIDs::outputLevel, 1.0f, 0.25f },
+            { "Hold", ParamIDs::limiterHold, 0.0f, 100.0f },
+            { "Release", ParamIDs::limiterRelease, 1.0f, 1000.0f },
+            { "On/Off", ParamIDs::limiterOn, 1.0f, 0.0f },
+        };
+
+        for (const auto& change : changes)
+        {
+            auto prepared = [&](DOOFAudioProcessor& p)
+            {
+                steadyTone(p, 0, 80.0);
+                setLimiter(p, true, 12.0f);
+                set(p, ParamIDs::outputLevel, 1.0f);
+            };
+
+            float reference = 0.0f;
+            for (float held : { change.a, change.b })
+            {
+                DOOFAudioProcessor p;
+                prepared(p);
+                set(p, change.id, held);
+                reference = std::max(reference, worstStep(renderAt(p, kSr, 0.6, kBlock, kBlock).left, from));
+            }
+
+            DOOFAudioProcessor p;
+            prepared(p);
+            set(p, change.id, change.a);
+            const auto out = renderAt(p, kSr, 0.6, kBlock, kBlock, 0, [&](int start)
+            {
+                set(p, change.id, (start / kBlock / 7) % 2 == 0 ? change.a : change.b);
+            });
+            const float step = worstStep(out.left, from);
+            expectLessThan(step, reference * 1.5f, juce::String(change.name) + ": worst step " + juce::String(step, 5)
+                                                   + " vs the tone's own " + juce::String(reference, 5));
+        }
+    }
+
+    void testMeters()
+    {
+        beginTest("8. The meters: a full-scale sine reads 0 dB within 0.1 dB; Gain Reduction is the gain applied within 0.1 dB; the clip light latches until cleared");
+        using namespace Phase9VerifyFixtures;
+
+        DOOFAudioProcessor p;
+        steadyTone(p, 0, 1000.0);
+        set(p, ParamIDs::outputLevel, 1.0f);
+        setLimiter(p, true, 6.0f);   // held at full scale by the limiter: a full-scale sine
+        std::unique_ptr<juce::AudioProcessorEditor> owned { p.createEditor() };
+        auto& editor = *dynamic_cast<DOOFAudioProcessorEditor*>(owned.get());
+
+        renderAt(p, kSr, 0.3, kBlock, kBlock);
+        editor.tickMeters(10.0);   // the attack's reading, then let it all fall away
+        editor.tickMeters(10.0);
+        const auto out = renderAt(p, kSr, 0.2, kBlock, kBlock, -1, nullptr, nullptr, false);
+        editor.tickMeters(1.0 / 30.0);
+        const auto& display = editor.getMeterDisplay();
+
+        expectWithinAbsoluteError(peak(out.left), 1.0f, 1.0e-6f, "A full-scale sine");
+        expectWithinAbsoluteError(display.outputDb(0), 0.0f, 0.1f, "Output reads 0 dB");
+        expectWithinAbsoluteError(display.outputDb(1), 0.0f, 0.1f);
+        const float applied = (float) db(p.getLimiter().getCurrentGain());
+        expectWithinAbsoluteError(display.reductionDb(), applied, 0.1f, "Gain reduction is the gain applied");
+        expectWithinAbsoluteError(display.inputDb() + display.reductionDb(), display.outputDb(0), 0.1f, "Input less the reduction is the output");
+        expect(! p.getLimiterMeters().hasClipped(), "At full scale, not over it");
+
+        setLimiter(p, false, 6.0f);
+        set(p, ParamIDs::outputLevel, 1.0f);
+        set(p, ParamIDs::layerLevel(0), 1.0f);
+        fiveLayersAtFullLevel(p);
+        renderAt(p, kSr, 0.2, kBlock, kBlock);
+        expect(p.getLimiterMeters().hasClipped(), "Off and over 0 dBFS: lit");
+        renderAt(p, kSr, 0.2, kBlock, kBlock, -1);   // no note: silence
+        expect(p.getLimiterMeters().hasClipped(), "Latched through silence");
+        p.getLimiterMeters().clearClip();
+        expect(! p.getLimiterMeters().hasClipped(), "Until cleared");
+    }
+
+    void testNoAllocationNoWaiting()
+    {
+        beginTest("9a. The audio thread never allocates and never waits: every limiter setting moving, the lookahead changing, the meters read continuously from another thread");
+        using namespace Phase9VerifyFixtures;
+        constexpr double rate = 48000.0;
+        const double blockMs = 1000.0 * kBlock / rate;
+
+        DOOFAudioProcessor p;
+        fiveLayersAtFullLevel(p);
+        p.setFXSlotModule(kMaster1, FX::ModuleType::clip);
+        p.prepareToPlay(rate, kBlock);
+
+        std::atomic<bool> running { true };
+        std::thread poll([&]
+        {
+            while (running.load())
+            {
+                auto reading = p.getLimiterMeters().take();
+                juce::ignoreUnused(reading);
+                if (p.getLimiterMeters().hasClipped())
+                    p.getLimiterMeters().clearClip();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+
+        juce::AudioBuffer<float> buffer(2, kBlock);
+        juce::MidiBuffer silence, hit;
+        hit.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8) 100), 17);
+        for (int i = 0; i < 4; ++i)
+            p.processBlock(buffer, silence);
+
+        const int count = (int) (4.0 * rate) / kBlock;
+        std::vector<double> times;
+        times.reserve((size_t) count);
+        std::int64_t allocations = 0;
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < count; ++i)
+        {
+            // The message thread's work, between blocks (not counted): settings moving.
+            set(p, ParamIDs::limiterDrive, (float) (i % 37));
+            set(p, ParamIDs::limiterRelease, i % 2 == 0 ? 1.0f : 1000.0f);
+            set(p, ParamIDs::limiterHold, (float) (i % 101));
+            set(p, ParamIDs::outputLevel, i % 3 == 0 ? 0.3f : 1.0f);
+            set(p, ParamIDs::limiterOn, (i / 13) % 2 == 0 ? 1.0f : 0.0f);
+            set(p, ParamIDs::limiterLookahead, (float) ((i / 29) % 11));
+
+            std::this_thread::sleep_until(start + std::chrono::microseconds((std::int64_t) (i * blockMs * 1000.0)));
+            const auto t0 = juce::Time::getHighResolutionTicks();
+            AllocationCounter::reset();
+            AllocationCounter::start();
+            p.processBlock(buffer, i % 23 == 0 ? hit : silence);
+            AllocationCounter::stop();
+            allocations += AllocationCounter::count();
+            times.push_back(juce::Time::highResolutionTicksToSeconds(juce::Time::getHighResolutionTicks() - t0) * 1000.0);
+        }
+        running = false;
+        poll.join();
+
+        const double worst = *std::max_element(times.begin(), times.end());
+        logMessage("  " + juce::String(count) + " blocks: worst " + juce::String(worst, 3) + " ms of " + juce::String(blockMs, 1) + " ms, "
+                   + juce::String(allocations) + " allocations");
+        expectEquals(allocations, (std::int64_t) 0, "No allocation on the audio thread");
+       #if ! JUCE_DEBUG
+        expectLessThan(worst, 0.5 * blockMs, "No block waited");
+       #endif
+    }
+
+    void testCpu()
+    {
+        beginTest("9b. CPU: the limiter under 0.5% of a core at 48 kHz, default and costliest settings; the metering unmeasurable");
+        constexpr double rate = 48000.0;
+        constexpr int block = 512;
+        constexpr double seconds = 10.0;
+        const int blocks = (int) (seconds * rate) / block;
+
+        // Hot kicks four times a second: a falling sweep at four times full scale.
+        std::vector<float> kick((size_t) (seconds * rate));
+        double phase = 0.0;
+        for (size_t i = 0; i < kick.size(); ++i)
+        {
+            const double t = std::fmod((double) i / rate, 0.25);
+            phase += juce::MathConstants<double>::twoPi * (50.0 + 150.0 * std::exp(-t / 0.03)) / rate;
+            kick[i] = (float) (4.0 * std::exp(-t / 0.2) * std::sin(phase));
+        }
+
+        auto time = [&](const std::function<const Limiter::Params&(int)>& paramsFor)
+        {
+            Limiter::Engine engine;
+            engine.prepare(rate, paramsFor(0));
+            std::vector<float> left((size_t) block), right((size_t) block);
+            double total = 0.0;
+            for (int b = 0; b < blocks; ++b)
+            {
+                std::copy_n(kick.begin() + (std::ptrdiff_t) b * block, block, left.begin());
+                std::copy_n(kick.begin() + (std::ptrdiff_t) b * block, block, right.begin());
+                const auto& params = paramsFor(b);
+                const auto t0 = juce::Time::getHighResolutionTicks();
+                engine.process(left.data(), right.data(), block, params);
+                total += juce::Time::highResolutionTicksToSeconds(juce::Time::getHighResolutionTicks() - t0);
+            }
+            return 100.0 * total / seconds;
+        };
+
+        const Limiter::Params defaults;
+        const double typical = time([&](int) -> const Limiter::Params& { return defaults; });
+
+        // Costliest: the longest lookahead and hold, the fastest release, and Drive and the output
+        // level always gliding.
+        std::array<Limiter::Params, 2> moving;
+        for (int s = 0; s < 2; ++s)
+        {
+            auto& m = moving[(size_t) s];
+            m.lookaheadMs = Limiter::kMaxLookaheadMs;
+            m.holdMs = Limiter::kMaxHoldMs;
+            m.releaseMs = Limiter::kMinReleaseMs;
+            m.driveDb = s == 0 ? 24.0f : 6.0f;
+            m.outputGain = s == 0 ? 1.0f : 0.3f;
+        }
+        const double costliest = time([&](int b) -> const Limiter::Params& { return moving[(size_t) ((b / 2) % 2)]; });
+
+        // The metering: one publish per block, the poll's take thirty times a second.
+        Limiter::Meters meters;
+        const auto t0 = juce::Time::getHighResolutionTicks();
+        for (int b = 0; b < blocks; ++b)
+        {
+            meters.publish(0.5f + 0.001f * (float) (b % 7), 0.9f, 0.4f, 0.4f, false);
+            if (b % 3 == 0)
+                juce::ignoreUnused(meters.take());
+        }
+        const double metering = 100.0 * juce::Time::highResolutionTicksToSeconds(juce::Time::getHighResolutionTicks() - t0) / seconds;
+
+        logMessage("  limiter default " + juce::String(typical, 3) + "% of a core, costliest " + juce::String(costliest, 3)
+                   + "%; metering " + juce::String(metering, 5) + "%");
+       #if JUCE_DEBUG
+        logMessage("  Debug build: measured and reported only; the budget is checked by the optimised build");
+       #else
+        expectLessThan(typical, 0.5, "Default settings");
+        expectLessThan(costliest, 0.5, "Costliest settings");
+        expectLessThan(metering, 0.005, "Metering: unmeasurable beside the limiter");
+       #endif
+    }
+};
+
+static Phase9VerifyTest phase9VerifyTest;
+
 // ── Test runner entry point ────────────────────────────────────────────────────
 
 int main()
