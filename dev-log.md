@@ -29,7 +29,7 @@ Each session gets an entry. Reference this alongside `project-reference.md` to u
 | 6 | Sub tuning + phase tools | Complete | ✅ |
 | 7 | FX suite + routing matrix | Complete | ✅ |
 | 8 | EQ + spectral analyzer | Complete | ✅ |
-| 9 | Master limiter + output | Built and verified; awaiting the hands-on check in Live | ✅ automated (threshold 6 revised, pending the user's OK) |
+| 9 | Master limiter + output | Built and verified; awaiting the hands-on check in Live | ✅ automated (threshold 6 revised, accepted 2026-12-11) |
 | 10 | Triggering | Not started | — |
 | 11 | Preset bank, export/drag-out | Not started | — |
 | 12 ★ | Skinning + layout polish (TARGET) | Not started | — |
@@ -126,6 +126,9 @@ Decisions made *during build* that supplement or override `project-reference.md 
     8. Meters: a full-scale sine reads 0 dB on Input and Output within 0.1 dB; Gain Reduction matches the applied gain within 0.1 dB; the clip light lights only when an output sample passes 0 dBFS and stays lit until clicked.
     9. CPU: the limiter under 0.5% of one core at 48 kHz at default and at the costliest settings (10 ms lookahead, 100 ms hold); metering unmeasurable; no waiting or allocation on the audio thread (Phase 8's counting allocator).
   - Existing tests that render a default processor will hear the kick one 2 ms lookahead later and must allow for the reported latency (a build task, not a decision).
+- **2026-12-11 — Phase 9 build results accepted (user's choices):**
+  - **Threshold 6's bound revised.** An older preset must render no further from Phase 8 than Phase 8's own float output was from exact arithmetic, one lookahead later. This replaces −120 dB, which is below what Phase 8 itself resolved on hot presets (−116.2 dB measured against Phase 8's own −107.1 dB on a preset peaking at +3.2 dB; the factory patch is −123.7 dB). No order of operations that keeps on and off bit-identical (threshold 3) could reach −120 dB.
+  - **The factory kick touching the limit is accepted as built.** After the DC blocker, its second half-cycle reaches +0.12 dB, so the limiter takes up to 0.12 dB off the first ~70 ms of the factory hit. The factory kick and the Drive default are unchanged; the user guide says so.
 - **2026-11-16 — Universal (Intel + Apple Silicon) build deferred until the product is finished** (Phase 14 release prep). Until then DOOF is built for the development Mac only, which is Intel x86_64; add `-DCMAKE_OSX_ARCHITECTURES="x86_64;arm64"` when the time comes.
 - **2026-11-16 — The company behind DOOF is 4Eternity.** `COMPANY_NAME` is `4Eternity` (the vendor hosts list DOOF under) and `BUNDLE_ID` is `com.4eternity.doof`. The manufacturer code stays `ECsy`: JUCE derives the VST3 class ID from the manufacturer and plugin codes, so changing either would orphan DOOF in every saved set, and hosts never display it. If it is ever to change to match the new name, it has to happen before DOOF is used in sets anyone cares about.
 
@@ -134,8 +137,6 @@ Decisions made *during build* that supplement or override `project-reference.md 
 ## Open Questions (unresolved across sessions)
 
 - **(2026-10-06) Should the factory sub's 2 ms attack be softened now that a Click layer supplies the transient?** The FFT showed the attack is a small transient of its own (98% of the sub's energy above 300 Hz is in its first 10 ms). On 2026-11-16 the stacked kick was judged cohesive with the attack unchanged; the question stays open by the user's choice.
-- **(2026-12-11) Threshold 6 can't be met as written on hot presets: accept the revised bound?** The design said an older preset renders like Phase 8 within −120 dB, one lookahead later. The factory patch does (−123.7 dB). A preset peaking at +3.2 dB comes out at −116.2 dB. That is float rounding in the DC blocker's feedback, which Phase 9 now runs before the output level instead of after the master gain. Phase 8's own float output is −107.1 dB from exact arithmetic on that preset, so −120 dB is below what Phase 8 itself resolved. No order of operations that keeps on and off bit-identical (threshold 3) can reach it. The verify pass now gates on "no further from Phase 8 than Phase 8's own rounding" and logs the figures. Waiting on the user: accept that bound, or choose another.
-- **(2026-12-11) The factory kick touches the limit: accept, or change the factory kick?** Round 1 said the default kick "never reaches the limit". Its ~0.98 peak was measured before the DC blocker. After it, the kick's second half-cycle (about 7 ms in) reaches 1.0137, +0.12 dB, so with the limiter on by default it takes up to 0.12 dB off the first ~70 ms of the factory hit. Options: accept it (the guide says so as built); lower the factory kick itself (its layer level or amp envelope) by about 0.2 dB so it sits under the limit; or start new patches at a Drive of −0.2 dB instead of 0 dB. The output level can't help: it comes after the limit. Waiting on the user.
 - **(2026-11-16) The Ableton DAW pass is still open.** Done: DOOF stays in a saved Live 12 project. Not yet done: patch recall after a full quit, host automation, sample rates and buffer sizes, export/freeze, fast rolls and multiple instances, and the GUI checks no test covers (clicking a strip's own controls, real mouse/keyboard on the click panel, idle CPU). Not a gate on any phase; run alongside Phase 6.
 
 ---
@@ -177,8 +178,8 @@ Decisions made *during build* that supplement or override `project-reference.md 
 - **Debug-only "no block waited" checks** (Phase 8's and Phase 9's) are now timed in Release only. In Debug, on a loaded machine, the OS paused blocks for 18-38 ms. The allocation counts hold in both builds.
 
 **Issues found and fixed along the way:**
-1. **The factory kick touches the limit** (0.12 dB, about 7 ms in): the DC blocker's overshoot, not a limiter fault. Left as built, recorded under Open Questions for the user's decision.
-2. **Threshold 6 is below Phase 8's own rounding** on hot presets: −116.2 dB against −120 dB. Measured three ways before any threshold moved. The gate is now Phase 8's own rounding; recorded under Open Questions for the user's decision.
+1. **The factory kick touches the limit** (0.12 dB, about 7 ms in): the DC blocker's overshoot, not a limiter fault. Accepted as built by the user (decision log).
+2. **Threshold 6 is below Phase 8's own rounding** on hot presets: −116.2 dB against −120 dB. Measured three ways before any threshold moved. The gate is now Phase 8's own rounding, accepted by the user (decision log).
 3. **The engine was slow at first**: a per-sample modulo, and a log per sample. Index wrapping and a cached log of the target cut the Release sweep from 14.4 s to 10.4 s.
 4. **A Phase 7 editor test read a freed component.** After a second macro assignment rebuilt the list, it kept a pointer to the old row. It had passed by luck since Phase 7 and began to crash intermittently once the heap layout changed. It now finds the row again.
 5. **Two bite-harness traps:**
@@ -194,14 +195,14 @@ Decisions made *during build* that supplement or override `project-reference.md 
 | 3. Transparent below the limit | ✅ 162 settings (Release × Hold × Lookahead × output level, with and without an EQ boost, blocks of 37 and 512): on and off bit-identical. |
 | 4. The bass | ✅ Hold 20, 50 and 100 ms: 0.0000 dB ripple and 0.0000% added THD at 30, 40, 60 and 100 Hz, every Release from 1 ms to 1 s. Hold 0 (reported, not gated), worst over Release: 3.87 / 3.40 / 2.61 / 1.53 dB ripple and 17.7 / 15.7 / 12.3 / 6.1% THD. |
 | 5. Hold and Release | ✅ Hold 0/20/50/100 ms held 0.000/20.000/50.000/100.000 ms. Release 10/50/200/1000 ms reached 37% of the depth in 10.062/50.042/200.021/1000.021 ms. |
-| 6. Older presets and sessions | ✅ (revised bound) A version 6 session and a version 6 `.doof` loaded mid-run both load off, with their master gain as the output level and the rest at defaults. Factory patch: −123.7 dB from Phase 8. Hot patch (+3.2 dB peak): −116.2 dB, against Phase 8's own rounding of −107.1 dB. See Open Questions. |
+| 6. Older presets and sessions | ✅ (revised bound) A version 6 session and a version 6 `.doof` loaded mid-run both load off, with their master gain as the output level and the rest at defaults. Factory patch: −123.7 dB from Phase 8. Hot patch (+3.2 dB peak): −116.2 dB, against Phase 8's own rounding of −107.1 dB (the revised bound, accepted). |
 | 7. Click-free | ✅ Drive, Output, Hold, Release and On/Off, each flipped every 7 blocks on an 80 Hz tone driven 12 dB: no step beyond 1.5x the tone's own. |
 | 8. The meters | ✅ A limited 1 kHz sine at full scale reads 0.0 dB within 0.1 dB. Gain Reduction equals the applied gain within 0.1 dB; Input less the reduction equals the Output. The clip light latches through silence until cleared, and never lights with the limiter on. |
 | 9. CPU, allocation, waiting (Release, i5-8500B, 48 kHz) | ✅ Limiter 0.152% of a core at default settings, 0.156% at the costliest (budget 0.5%). Metering 0.0002%. 0 allocations over 375 real-time blocks with every setting moving, the lookahead changing and the meters read from another thread. Worst block 0.59 ms of 10.7. |
 
 277 subtests across both binaries (138 + 139), 36 of them new, 0 failures, in Debug and Release. All targets build with zero compiler warnings.
 
-**Hands-on check (pending):** to install the Release build in Live's VST3 folder when the user asks. Then check:
+**Hands-on check, to do in Live:** the Phase 9 Release build was installed in `/Volumes/External SSD/Ableton/VST3 Plug-In` on 2026-12-11 (the code at `46f6009`, unchanged since; signature verifies; the Release tests pass at that code). Live was running, so it picks the new build up on its next start. To check:
 - the feel of Drive into the limiter on real kicks, and of Hold and Release;
 - whether the meters' 20 dB/s fall and 1.5 s hold read well;
 - the clip light;
@@ -209,7 +210,7 @@ Decisions made *during build* that supplement or override `project-reference.md 
 - that a Phase 8 set opens with the limiter off and sounds as before, its "Sub Gain" automation now driving "Output Level";
 - CPU.
 
-**Next steps:** the user's decisions on the two open questions above; the hands-on check; then Phase 10 — Triggering.
+**Next steps:** the hands-on check; then Phase 10 — Triggering.
 
 ---
 
