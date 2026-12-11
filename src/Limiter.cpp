@@ -20,6 +20,48 @@ namespace Limiter
         return juce::jmax(0, juce::roundToInt(juce::jlimit(0.0, (double) kMaxLookaheadMs, lookaheadMs) * 0.001 * sampleRate));
     }
 
+    juce::String decibelText(double db)
+    {
+        const double rounded = std::round(db * 10.0) / 10.0;
+        if (juce::exactlyEqual(rounded, 0.0))
+            return "0.0 dB";
+        return (rounded > 0.0 ? "+" : "") + juce::String(rounded, 1) + " dB";
+    }
+
+    juce::String millisecondText(double ms)
+    {
+        if (ms >= 999.5)
+            return juce::String(ms / 1000.0, 2) + " s";
+        if (ms >= 99.95)
+            return juce::String(juce::roundToInt(ms)) + " ms";
+        if (ms >= 9.995)
+            return juce::String(ms, 1) + " ms";
+        return juce::String(juce::jmax(0.0, ms), 2) + " ms";
+    }
+
+    double millisecondsFromText(const juce::String& text)
+    {
+        const auto t = text.trim().toLowerCase();
+        const double value = t.getDoubleValue();
+        const bool seconds = t.endsWith("s") && ! t.endsWith("ms");
+        return seconds ? value * 1000.0 : value;
+    }
+
+    juce::String outputLevelText(double gain)
+    {
+        if (gain <= 0.0)
+            return "-inf dB";
+        return decibelText(20.0 * std::log10(gain));
+    }
+
+    double outputLevelFromText(const juce::String& text)
+    {
+        const auto t = text.trim().toLowerCase();
+        if (t.startsWith("-inf"))
+            return 0.0;
+        return juce::jlimit(0.0, 1.0, (double) juce::Decibels::decibelsToGain((float) t.getDoubleValue()));
+    }
+
     // ── Meters ────────────────────────────────────────────────────────────────
 
     void Meters::raise(std::atomic<float>& value, float candidate) noexcept

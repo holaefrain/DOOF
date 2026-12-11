@@ -15,6 +15,9 @@
 //       ASSIGN { macro, slot, target, depth }
 //     ANALYZER { inputTrace, peakHold }           <- the EQ page's analyzer switches (version 6)
 //
+// Version 7 adds no node: the limiter's settings are APVTS parameters. It exists so a load can tell
+// an older state, which must come back with the limiter off, from a new one.
+//
 // Both envelopes are EnvelopeIDs::envelopeType ("ENVELOPE"), so curveProp distinguishes them.
 // Never rename any of these once a preset has shipped - same rule as APVTS parameter IDs (§2).
 //
@@ -31,6 +34,9 @@
 //   6      - Phase 8: adds ANALYZER. The Output EQ parameters are in the APVTS and default to a
 //            flat EQ at 4 bands, which is bit-identical to no EQ - how an older file sounded; a
 //            missing ANALYZER means both switches on, their defaults. No branch again.
+//   7      - Phase 9: the limiter. Its parameters default to on, but an older file sounded with no
+//            limiter, so a load older than version 7 switches it off (user decision 2026-12-08);
+//            the rest of its settings take their defaults. The one branch on the version.
 //
 // Only the flat layout needs detecting explicitly, which absence of versionProp does. Reading a
 // version 2 file needs no branch of its own: the view preferences are read with defaults, and the
@@ -52,7 +58,10 @@ namespace PresetIDs
     static const juce::String ampCurveTag   = "amp";
 
     // Bumped whenever the layout above changes shape.
-    static constexpr int currentVersion = 6;
+    static constexpr int currentVersion = 7;
+
+    // The version an older state is read as when it has none: Phase 3's flat layout.
+    static constexpr int unversioned = 1;
 }
 
 namespace
@@ -238,6 +247,14 @@ DOOFAudioProcessor::DOOFAudioProcessor()
                  && cached.gain != nullptr && cached.q != nullptr && cached.slope != nullptr);
     }
 
+    limiterOnParam        = apvts.getRawParameterValue(ParamIDs::limiterOn);
+    limiterDriveParam     = apvts.getRawParameterValue(ParamIDs::limiterDrive);
+    limiterHoldParam      = apvts.getRawParameterValue(ParamIDs::limiterHold);
+    limiterReleaseParam   = apvts.getRawParameterValue(ParamIDs::limiterRelease);
+    limiterLookaheadParam = apvts.getRawParameterValue(ParamIDs::limiterLookahead);
+    jassert(limiterOnParam != nullptr && limiterDriveParam != nullptr && limiterHoldParam != nullptr
+             && limiterReleaseParam != nullptr && limiterLookaheadParam != nullptr);
+
     // Records the slots' types so prepareToPlay builds them; no module exists before a sample rate.
     updateFXModules();
     startTimerHz(kFXPollHz);
@@ -321,12 +338,17 @@ DOOFAudioProcessor::createParameterLayout()
 {
     juce::AudioProcessorValueTreeState::ParameterLayout layout;
 
-    // sub.gain — linear master gain applied after the layer mix, range [0, 1].
+    // sub.gain — the output level: a linear gain, range [0, 1], the very last stage since Phase 9.
+    // With the limiter on it is the loudest peak the kick can have. Shown in dB; the host name
+    // changed from "Sub Gain" in Phase 9 (user decision 2026-12-08), the ID and range never will.
     layout.add(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID { ParamIDs::subGain, 1 },
-        "Sub Gain",
+        juce::ParameterID { ParamIDs::outputLevel, 1 },
+        "Output Level",
         juce::NormalisableRange<float>(0.0f, 1.0f),
-        0.8f // default: 80% level
+        0.8f, // default: 80%, -1.9 dB
+        juce::AudioParameterFloatAttributes()
+            .withStringFromValueFunction([](float gain, int) { return Limiter::outputLevelText(gain); })
+            .withValueFromStringFunction([](const juce::String& text) { return (float) Limiter::outputLevelFromText(text); })
     ));
 
     // Master tuning and key root (Phase 6, §3.5). Both global: they describe the patch as a whole,
@@ -639,6 +661,73 @@ DOOFAudioProcessor::createParameterLayout()
         ));
     }
 
+    // The limiter (Phase 9, §3.9), appended last. On for a new patch; an older state loads with it
+    // off (setStateInformation). Macros don't reach it (user decision 2026-12-11).
+    layout.add(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID { ParamIDs::limiterOn, 1 },
+        "Limiter On",
+        true
+    ));
+
+    // No step: 0 dB is exact, and changes nothing.
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { ParamIDs::limiterDrive, 1 },
+        "Limiter Drive",
+        juce::NormalisableRange<float>(Limiter::kMinDriveDb, Limiter::kMaxDriveDb),
+        Limiter::kDefaultDriveDb,
+        juce::AudioParameterFloatAttributes()
+            .withStringFromValueFunction([](float db, int) { return Limiter::decibelText(db); })
+            .withValueFromStringFunction([](const juce::String& text)
+            {
+                return juce::jlimit(Limiter::kMinDriveDb, Limiter::kMaxDriveDb, text.trim().getFloatValue());
+            })
+    ));
+
+    // Skewed so the bass-safe 20 ms default sits at the centre of the knob (user decision 2026-12-11).
+    juce::NormalisableRange<float> holdRange { 0.0f, Limiter::kMaxHoldMs };
+    holdRange.setSkewForCentre(Limiter::kDefaultHoldMs);
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { ParamIDs::limiterHold, 1 },
+        "Limiter Hold",
+        holdRange,
+        Limiter::kDefaultHoldMs,
+        juce::AudioParameterFloatAttributes()
+            .withStringFromValueFunction([](float ms, int) { return Limiter::millisecondText(ms); })
+            .withValueFromStringFunction([](const juce::String& text)
+            {
+                return juce::jlimit(0.0f, Limiter::kMaxHoldMs, (float) Limiter::millisecondsFromText(text));
+            })
+    ));
+
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { ParamIDs::limiterRelease, 1 },
+        "Limiter Release",
+        logRange(Limiter::kMinReleaseMs, Limiter::kMaxReleaseMs),
+        Limiter::kDefaultReleaseMs,
+        juce::AudioParameterFloatAttributes()
+            .withStringFromValueFunction([](float ms, int) { return Limiter::millisecondText(ms); })
+            .withValueFromStringFunction([](const juce::String& text)
+            {
+                return juce::jlimit(Limiter::kMinReleaseMs, Limiter::kMaxReleaseMs, (float) Limiter::millisecondsFromText(text));
+            })
+    ));
+
+    // Kept out of automation: it moves the latency, which a host can't follow mid-playback without a
+    // glitch (user decision 2026-12-08).
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { ParamIDs::limiterLookahead, 1 },
+        "Limiter Lookahead",
+        juce::NormalisableRange<float>(0.0f, Limiter::kMaxLookaheadMs),
+        Limiter::kDefaultLookaheadMs,
+        juce::AudioParameterFloatAttributes()
+            .withAutomatable(false)
+            .withStringFromValueFunction([](float ms, int) { return Limiter::millisecondText(ms); })
+            .withValueFromStringFunction([](const juce::String& text)
+            {
+                return juce::jlimit(0.0f, Limiter::kMaxLookaheadMs, (float) Limiter::millisecondsFromText(text));
+            })
+    ));
+
     return layout;
 }
 
@@ -705,7 +794,12 @@ void DOOFAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     for (int slot = 0; slot < FX::kNumSlots; ++slot)
         types[(size_t) slot] = (int) slotParams[(size_t) slot].type->load();
     fx.setModuleTypes(types, (int) oversamplingParam->load(), true);
-    setLatencySamples(fx.getLatencySamples());
+
+    // The limiter at this rate, starting where its parameters say; its lookahead joins the FX's
+    // latency.
+    readLimiterParams();
+    limiter.prepare(sampleRate, limiterParams);
+    setLatencySamples(getTotalLatencySamples());
 
     // The Output EQ starts every band where its parameters say, with no glide or fade; it adds no
     // latency. The tap's copy of the EQ input is sized to the chunks processBlock renders.
@@ -806,10 +900,7 @@ void DOOFAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
 
     readFXParams();
     readEQParams();
-
-    // The master gain is loaded once for the whole block rather than per chunk or sub-range, so
-    // splitting the loop can't change how often it is sampled.
-    const float gain = masterGainParam->load();
+    readLimiterParams();
 
     // Step 2 — render the block, split at every MIDI event, in chunks no longer than the FX
     // buses. A chunk is the whole block unless the host sends more than it announced.
@@ -885,7 +976,8 @@ void DOOFAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
         renderLayers(rendered - chunkStart, chunkEnd - rendered);
         rendered = chunkEnd;
 
-        // Step 3 — the FX section, the Output EQ, then the output stage.
+        // Step 3 — the FX section, the Output EQ, then the output stage: the DC blocker and the
+        // limiter, which ends with the output level.
         const int chunkLength = chunkEnd - chunkStart;
         float* chunkLeft  = left + chunkStart;
         float* chunkRight = right + chunkStart;
@@ -911,7 +1003,8 @@ void DOOFAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
                              chunkHits.data(), numChunkHits);
         }
 
-        applyOutputStage(chunkLeft, chunkRight, chunkLength, gain);
+        applyDCBlocker(chunkLeft, chunkRight, chunkLength);
+        limiter.process(chunkLeft, chunkRight, chunkLength, limiterParams);
     }
 }
 
@@ -1066,7 +1159,27 @@ void DOOFAudioProcessor::renderLayers(int busOffset, int numSamples)
 
 // Master gain, then the DC blocker, per channel. The blocker is last of all so that DC from an
 // asymmetric distortion anywhere in the FX is removed with the synthesis's own.
-void DOOFAudioProcessor::applyOutputStage(float* left, float* right, int numSamples, float gain)
+void DOOFAudioProcessor::readLimiterParams()
+{
+    limiterParams.on          = limiterOnParam->load() > 0.5f;
+    limiterParams.driveDb     = limiterDriveParam->load();
+    limiterParams.holdMs      = limiterHoldParam->load();
+    limiterParams.releaseMs   = limiterReleaseParam->load();
+    limiterParams.lookaheadMs = limiterLookaheadParam->load();
+
+    // Loaded once for the whole block rather than per chunk or sub-range, so splitting the loop
+    // can't change how often it is sampled; the limiter glides it.
+    limiterParams.outputGain  = masterGainParam->load();
+}
+
+double DOOFAudioProcessor::getTailLengthSeconds() const
+{
+    const double rate = getSampleRate();
+    const double lookahead = rate > 0.0 ? limiter.getLatencySamples() / rate : 0.0;
+    return fxTailSeconds.load(std::memory_order_relaxed) + lookahead;
+}
+
+void DOOFAudioProcessor::applyDCBlocker(float* left, float* right, int numSamples)
 {
     float* channels[] { left, right };
 
@@ -1075,7 +1188,7 @@ void DOOFAudioProcessor::applyOutputStage(float* left, float* right, int numSamp
         float* data = channels[ch];
         for (int i = 0; i < numSamples; ++i)
         {
-            const float sample = data[i] * gain;
+            const float sample = data[i];
             const float blocked = sample - dcBlockerX[ch] + dcBlockerR * dcBlockerY[ch];
             dcBlockerX[ch] = sample;
             dcBlockerY[ch] = blocked;
@@ -1162,7 +1275,24 @@ void DOOFAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
     // a bare PARAM child for every parameter the loaded tree omits, and reading that child back
     // falls through to the parameter's default. Verified against JUCE rather than assumed, and
     // pinned by Phase4StateTest (b) since a pre-mixer preset loading correctly depends on it.
-    const auto apvtsState = root.getChildWithName(apvts.state.getType());
+    const int version = root.getProperty(PresetIDs::versionProp, PresetIDs::unversioned);
+    auto apvtsState = root.getChildWithName(apvts.state.getType()).createCopy();
+
+    // An older state sounded with no limiter, so it comes back with the limiter off (version 7).
+    // Written into the loaded tree rather than set afterwards, so it lands with everything else.
+    if (apvtsState.isValid() && version < 7)
+    {
+        static const juce::Identifier paramType { "PARAM" }, idProp { "id" }, valueProp { "value" };
+        auto param = apvtsState.getChildWithProperty(idProp, ParamIDs::limiterOn);
+        if (! param.isValid())
+        {
+            param = juce::ValueTree(paramType);
+            param.setProperty(idProp, ParamIDs::limiterOn, nullptr);
+            apvtsState.appendChild(param, nullptr);
+        }
+        param.setProperty(valueProp, 0.0f, nullptr);
+    }
+
     if (apvtsState.isValid())
         apvts.replaceState(apvtsState);
 
@@ -1271,7 +1401,8 @@ void DOOFAudioProcessor::updateFXModules()
 
     // The engine's latency changes once the audio thread has actually swapped a module in, which
     // is a block or so after the offer above - so this catches up on the following poll.
-    if (const int latency = fx.getLatencySamples(); latency != getLatencySamples())
+    // Likewise the limiter's lookahead, which the audio thread takes up at its next block.
+    if (const int latency = getTotalLatencySamples(); latency != getLatencySamples())
         setLatencySamples(latency);
 
     // Tail: the longer insert's, plus Master's, since the master chain hears both.

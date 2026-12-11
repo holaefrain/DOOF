@@ -37,6 +37,14 @@ namespace Limiter
     // The lookahead in whole samples: the limiter's latency.
     int lookaheadSamples(double lookaheadMs, double sampleRate) noexcept;
 
+    // Display text for the limiter's controls and the output level, as their parameters report it.
+    // The parsers accept what the text functions print, and bare numbers.
+    juce::String decibelText(double db);                      // "+3.0 dB", "0.0 dB", "-12.0 dB"
+    juce::String millisecondText(double ms);                  // "2.00 ms", "20.0 ms", "100 ms", "1.00 s"
+    double millisecondsFromText(const juce::String& text);    // "20", "20 ms", "1 s"
+    juce::String outputLevelText(double gain);                // the linear output level in dB: "-1.9 dB", "-inf dB"
+    double outputLevelFromText(const juce::String& text);     // dB back to a gain, 0 to 1
+
     struct Params
     {
         bool on = true;

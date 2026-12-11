@@ -9,6 +9,7 @@
 #include "OutputEQ.h"
 #include "AnalyzerTap.h"
 #include "AnalyzerViewPrefs.h"
+#include "Limiter.h"
 #include <array>
 #include <memory>
 #include <vector>
@@ -19,11 +20,12 @@
 // serialisation live here or in classes it owns.  The editor is a separate
 // object that attaches and detaches independently.
 //
-// Signal path (Phase 8, §7.1, §7.2):
+// Signal path (Phase 9, §7.1, §7.2, §3.9):
 //   MIDI → five layers (mono) → each summed into its route's bus (Dry / Insert A / Insert B / both)
 //        → FXEngine: inserts (stereo from here on), route alignment, Master FX
 //        → Output EQ (its input and output copied to the analyzer tap while the EQ page shows)
-//        → master gain → DC blocker → out
+//        → DC blocker → limiter drive → limiter → output level → out
+// The reported latency is the FX's plus the limiter's lookahead.
 class DOOFAudioProcessor : public juce::AudioProcessor,
                            private juce::Timer
 {
@@ -57,8 +59,9 @@ public:
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
     // The longest FX tail the current slots can produce (reverb decay, delay repeats), kept current
-    // by the FX poll below. Zero with no delay or reverb in any slot.
-    double getTailLengthSeconds() const override { return fxTailSeconds.load(std::memory_order_relaxed); }
+    // by the FX poll below, plus the limiter's lookahead. Zero with no delay or reverb in any slot
+    // and no lookahead.
+    double getTailLengthSeconds() const override;
 
     // ── Program/preset stubs (full browser added in Phase 11) ───────────────
     int getNumPrograms() override { return 1; }
@@ -136,6 +139,17 @@ public:
     AnalyzerViewPrefs&       getAnalyzerViewPrefs()       { return analyzerViewPrefs; }
     const AnalyzerViewPrefs& getAnalyzerViewPrefs() const { return analyzerViewPrefs; }
 
+    // ── Limiter and output level (Phase 9) ───────────────────────────────────
+
+    // The limiter as the audio thread runs it, for tests (its gain, its latency).
+    const Limiter::Engine& getLimiter() const { return limiter; }
+
+    // The meters' readings, taken by the editor's poll, which also clears the clip light.
+    Limiter::Meters& getLimiterMeters() { return limiter.getMeters(); }
+
+    // The whole reported latency: the FX's plus the limiter's lookahead, in samples.
+    int getTotalLatencySamples() const { return fx.getLatencySamples() + limiter.getLatencySamples(); }
+
 private:
     // Builds the parameter layout passed to the APVTS constructor.
     // Parameter IDs follow the stable namespaced format defined in §2 of project-reference.md.
@@ -155,14 +169,17 @@ private:
     // is a valid no-op.
     void renderLayers(int busOffset, int numSamples);
 
-    // After the FX: master gain, then the DC blocker, per channel.
-    void applyOutputStage(float* left, float* right, int numSamples, float gain);
+    // After the Output EQ: the DC blocker, per channel. The limiter follows it.
+    void applyDCBlocker(float* left, float* right, int numSamples);
 
     // Reads every FX parameter for this block into fxParams. Audio thread: atomics only.
     void readFXParams();
 
     // Likewise for the Output EQ, into eqParams.
     void readEQParams();
+
+    // Likewise for the limiter and the output level, into limiterParams.
+    void readLimiterParams();
 
     // The FX poll (updateFXModules).
     void timerCallback() override;
@@ -243,7 +260,7 @@ private:
     };
 
     std::array<LayerParams, LayerAudibility::kNumLayers> layerParams;
-    std::atomic<float>* masterGainParam = nullptr;
+    std::atomic<float>* masterGainParam = nullptr;   // sub.gain: the output level since Phase 9
     std::atomic<float>* masterTuneParam = nullptr; // master.tune, cents (Phase 6)
     std::atomic<float>* keyRootParam    = nullptr; // master.keyRoot, MIDI note (Phase 6)
 
@@ -293,6 +310,16 @@ private:
     std::array<std::vector<float>, 2> eqInputCopy;
     static constexpr int kMaxChunkHits = 32;
     std::array<int, kMaxChunkHits> chunkHits {};
+
+    // Phase 9's limiter parameters, cached for the same reason; the limiter, and this block's
+    // parameters for it (the output level included).
+    std::atomic<float>* limiterOnParam        = nullptr;
+    std::atomic<float>* limiterDriveParam     = nullptr;
+    std::atomic<float>* limiterHoldParam      = nullptr;
+    std::atomic<float>* limiterReleaseParam   = nullptr;
+    std::atomic<float>* limiterLookaheadParam = nullptr;
+    Limiter::Engine limiter;
+    Limiter::Params limiterParams;
 
     // Kept current by updateFXModules, read by getTailLengthSeconds from any thread.
     std::atomic<double> fxTailSeconds { 0.0 };
@@ -352,8 +379,9 @@ private:
 
     // DC blocker state variables, one pair per output channel.
     // Implements y[n] = x[n] - x[n-1] + R * y[n-1] — a one-pole high-pass (~10 Hz) that
-    // removes any DC offset introduced by the synthesis or FX chain. The very last stage, so DC an
-    // asymmetric distortion generates is removed too.
+    // removes any DC offset introduced by the synthesis or FX chain. After the FX, so DC an
+    // asymmetric distortion generates is removed too, and before the limiter, so no filter after
+    // it can push a peak back over the limit (user decision 2026-12-08).
     std::array<float, 2> dcBlockerX {}; // previous input sample
     std::array<float, 2> dcBlockerY {}; // previous output sample
     float dcBlockerR = 0.0f; // coefficient, computed from sample rate in prepareToPlay

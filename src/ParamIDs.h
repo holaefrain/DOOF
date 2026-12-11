@@ -15,8 +15,8 @@
 // against can never be renamed or removed.
 namespace ParamIDs
 {
-    // Master output gain, applied after the layer mix. Predates the mixer,
-    // when it was the single Sub layer's own gain — hence the name, which is
+    // The output level: since Phase 9 the very last gain, after the limiter (see outputLevel below).
+    // Predates the mixer, when it was the single Sub layer's own gain — hence the name, which is
     // now historical but frozen by the never-rename rule above.
     static const juce::String subGain = "sub.gain";
 
@@ -183,4 +183,16 @@ namespace ParamIDs
 
     // Host-facing names: "Output EQ Band 3 Freq".
     inline juce::String eqBandName (int band) { return "Output EQ Band " + juce::String(band + 1); }
+
+    // ── Limiter and output level (Phase 9, §3.9) ─────────────────────────────
+
+    // The output level is sub.gain: the master gain since Phase 1, moved after the limiter and
+    // renamed "Output Level" for the host in Phase 9 (user decision 2026-12-08). The ID is permanent.
+    static const juce::String outputLevel = subGain;
+
+    static const juce::String limiterOn        = "limiter.on";
+    static const juce::String limiterDrive     = "limiter.drive";
+    static const juce::String limiterHold      = "limiter.hold";
+    static const juce::String limiterRelease   = "limiter.release";
+    static const juce::String limiterLookahead = "limiter.lookahead";
 }
