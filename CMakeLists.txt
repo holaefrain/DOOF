@@ -121,6 +121,7 @@ target_sources(DOOF
         src/AnalyzerTap.cpp       # the analyzer's lock-free queue off the audio thread (Phase 8)
         src/Analyzer.cpp          # the analyzer's FFTs and traces, on the message thread
         src/EQPage.cpp            # the EQ page: the graph, band tiles and the selected band's editor
+        src/Limiter.cpp           # the output stage's brickwall limiter and its meters (Phase 9)
 )
 
 # Compile-time definitions applied to the plugin target.
@@ -184,6 +185,8 @@ target_sources(DOOFTests
         tests/AnalyzerTests.cpp  # Phase 8: the analyzer's tap, calibration, traces and peak hold
         src/AnalyzerTap.cpp
         src/Analyzer.cpp
+        tests/LimiterTests.cpp   # Phase 9: the limiter on its own
+        src/Limiter.cpp
 )
 
 # Expose the src/ directory so tests can #include "SubVoice.h" without path prefixes.
@@ -252,6 +255,7 @@ target_sources(DOOFIntegrationTests
         src/AnalyzerTap.cpp
         src/Analyzer.cpp
         src/EQPage.cpp
+        src/Limiter.cpp
 )
 
 target_include_directories(DOOFIntegrationTests PRIVATE src)
