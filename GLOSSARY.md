@@ -111,3 +111,29 @@ _Avoid_: trigger, note (for the occurrence)
 **Peak hold**:
 The analyzer line showing the highest level each frequency of the output trace reached during the current hit.
 _Avoid_: freeze, max trace, hold trace
+
+### Output stage
+
+**Limiter**:
+The last stage of the kick: it keeps every peak at or below the output level, so the kick can never go louder than that.
+_Avoid_: master limiter (there is only one), compressor, clipper
+
+**Limiter drive**:
+How hard the kick is pushed into the limiter; more drive means more gain reduction and a louder-sounding kick at the same output level.
+_Avoid_: drive (on its own: that is a module and a Clip control), input gain, pre gain
+
+**Output level**:
+How loud the kick leaves DOOF; with the limiter on, the loudest peak it can have.
+_Avoid_: master gain, volume, ceiling, sub gain
+
+**Gain reduction**:
+How far the limiter is turning the kick down at a given moment, in dB.
+_Avoid_: GR (in prose), compression, attenuation
+
+**Lookahead**:
+How far ahead the limiter sees the peaks coming, which is also the delay it adds to the kick.
+_Avoid_: attack, latency (the latency is the lookahead plus the FX's)
+
+**Limiter hold**:
+How long the limiter keeps the gain down after a peak before it starts to recover.
+_Avoid_: hold (on its own: the analyzer's peak hold is something else), sustain
