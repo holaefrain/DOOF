@@ -122,6 +122,8 @@ target_sources(DOOF
         src/Analyzer.cpp          # the analyzer's FFTs and traces, on the message thread
         src/EQPage.cpp            # the EQ page: the graph, band tiles and the selected band's editor
         src/Limiter.cpp           # the output stage's brickwall limiter and its meters (Phase 9)
+        src/LimiterMeters.cpp     # how the meters move, and the tab row's limiter strip
+        src/LimiterPage.cpp       # the Limiter page: large meters and every limiter control
 )
 
 # Compile-time definitions applied to the plugin target.
@@ -256,6 +258,8 @@ target_sources(DOOFIntegrationTests
         src/Analyzer.cpp
         src/EQPage.cpp
         src/Limiter.cpp
+        src/LimiterMeters.cpp
+        src/LimiterPage.cpp
 )
 
 target_include_directories(DOOFIntegrationTests PRIVATE src)

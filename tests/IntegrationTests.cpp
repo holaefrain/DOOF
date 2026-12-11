@@ -13,6 +13,8 @@
 #include "Analyzer.h"
 #include "OutputEQ.h"
 #include "EQPage.h"
+#include "LimiterPage.h"
+#include "LimiterMeters.h"
 
 #include <juce_dsp/juce_dsp.h> // FFT for Phase5VerifyTest (c)
 
@@ -7165,6 +7167,255 @@ public:
 };
 
 static Phase9StateTest phase9StateTest;
+
+// Phase9EditorTest — the limiter on screen: the Limiter tab and page, the strip in the tab row on
+// every page, the controls' attachments and units, and the meters - what they read from a render,
+// how they fall and hold, and the clip light.
+class Phase9EditorTest : public juce::UnitTest
+{
+public:
+    Phase9EditorTest() : juce::UnitTest("Phase9Editor") {}
+
+    struct Rig
+    {
+        DOOFAudioProcessor processor;
+        std::unique_ptr<juce::AudioProcessorEditor> owned { processor.createEditor() };
+        DOOFAudioProcessorEditor& editor { *dynamic_cast<DOOFAudioProcessorEditor*>(owned.get()) };
+        LimiterPage& page { *dynamic_cast<LimiterPage*>(editor.findChildWithID(LimiterPage::pageID)) };
+        LimiterMeters::Strip& strip { *dynamic_cast<LimiterMeters::Strip*>(editor.findChildWithID(LimiterMeters::Strip::stripID)) };
+    };
+
+    static juce::Component* findDeep(juce::Component& root, const juce::String& id)
+    {
+        if (root.getComponentID() == id)
+            return &root;
+        for (auto* child : root.getChildren())
+            if (auto* found = findDeep(*child, id))
+                return found;
+        return nullptr;
+    }
+
+    template <typename T>
+    static T* find(juce::Component& root, const juce::String& id) { return dynamic_cast<T*>(findDeep(root, id)); }
+
+    static float renderPeakDb(const std::vector<float>& x)
+    {
+        float peak = 0.0f;
+        for (float v : x)
+            peak = std::max(peak, std::abs(v));
+        return LimiterMeters::toDb(peak);
+    }
+
+    void runTest() override
+    {
+        using namespace Phase9Fixtures;
+        using Page = DOOFAudioProcessorEditor::Page;
+
+        beginTest("(a) The Limiter tab after EQ shows the Limiter page and only it; the other tabs take it away");
+        {
+            Rig r;
+            auto* eqTab = find<juce::TextButton>(r.editor, DOOFAudioProcessorEditor::eqTabID);
+            auto* tab = find<juce::TextButton>(r.editor, DOOFAudioProcessorEditor::limiterTabID);
+            expect(tab != nullptr && eqTab != nullptr);
+            if (tab == nullptr || eqTab == nullptr)
+                return;
+            expectEquals(tab->getButtonText(), juce::String("Limiter"));
+            expectEquals(tab->getX(), eqTab->getRight() + 4, "Next after EQ");
+
+            expect(! r.page.isVisible());
+            tab->triggerClick();
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(20);
+            expect(r.editor.getPage() == Page::limiter);
+            expect(r.page.isVisible() && tab->getToggleState());
+            expect(! findDeep(r.editor, FXPage::pageID)->isVisible() && ! findDeep(r.editor, EQPage::pageID)->isVisible());
+            expect(r.page.getBounds() == r.editor.getLocalBounds().withTrimmedTop(28), "Everything under the tab row: " + r.page.getBounds().toString());
+
+            for (auto other : { Page::edit, Page::fx, Page::eq })
+            {
+                r.editor.showPage(other);
+                expect(! r.page.isVisible());
+                r.editor.showPage(Page::limiter);
+                expect(r.page.isVisible());
+            }
+        }
+
+        beginTest("(b) The strip sits in the tab row on every page, between the tabs and Save/Load, and its On switch is the limiter's");
+        {
+            Rig r;
+            auto* tab = find<juce::TextButton>(r.editor, DOOFAudioProcessorEditor::limiterTabID);
+            const auto strip = r.strip.getBounds();
+            expect(strip.getY() >= 0 && strip.getBottom() <= 28, "In the tab row");
+            expect(strip.getX() >= tab->getRight(), "After the tabs");
+            for (auto* child : r.editor.getChildren())
+                if (auto* button = dynamic_cast<juce::TextButton*>(child); button != nullptr && button->getButtonText().startsWith("Save"))
+                    expect(strip.getRight() <= button->getX(), "Before Save/Load");
+            for (auto* id : { LimiterMeters::Strip::onID, LimiterMeters::Strip::reductionID, LimiterMeters::Strip::outputLeftID,
+                              LimiterMeters::Strip::outputRightID, LimiterMeters::Strip::clipID })
+            {
+                auto* c = findDeep(r.strip, id);
+                expect(c != nullptr && ! c->getBounds().isEmpty() && r.strip.getLocalBounds().contains(c->getBounds()), juce::String(id) + " laid out");
+            }
+
+            for (auto page : { Page::edit, Page::fx, Page::eq, Page::limiter })
+            {
+                r.editor.showPage(page);
+                expect(r.strip.isVisible(), "On every page");
+            }
+
+            auto* on = find<juce::ToggleButton>(r.strip, LimiterMeters::Strip::onID);
+            expect(on->getToggleState(), "On, as a new patch is");
+            on->setToggleState(false, juce::sendNotificationSync);
+            expectEquals(raw(r.processor, ParamIDs::limiterOn), 0.0f, "The switch turns the limiter off");
+            set(r.processor, ParamIDs::limiterOn, 1.0f);
+            expect(on->getToggleState(), "And follows the host");
+            expect(find<juce::ToggleButton>(r.page, LimiterPage::onID)->getToggleState(), "As does the page's");
+        }
+
+        beginTest("(c) The page's controls drive their parameters and read in their units");
+        {
+            Rig r;
+            r.editor.showPage(Page::limiter);
+            auto* drive = find<juce::Slider>(r.page, LimiterPage::driveID);
+            auto* output = find<juce::Slider>(r.page, LimiterPage::outputID);
+            auto* hold = find<juce::Slider>(r.page, LimiterPage::holdID);
+            auto* release = find<juce::Slider>(r.page, LimiterPage::releaseID);
+            auto* lookahead = find<juce::Slider>(r.page, LimiterPage::lookaheadID);
+            expect(drive && output && hold && release && lookahead);
+            if (! (drive && output && hold && release && lookahead))
+                return;
+
+            for (auto* knob : { drive, output, hold, release, lookahead })
+                expect(! knob->getBounds().isEmpty() && r.page.getLocalBounds().contains(knob->getBounds()), knob->getComponentID());
+
+            expectEquals(output->getTextFromValue(output->getValue()), juce::String("-1.9 dB"));
+            expectEquals(drive->getTextFromValue(drive->getValue()), juce::String("0.0 dB"));
+            expectEquals(hold->getTextFromValue(hold->getValue()), juce::String("20.0 ms"));
+            expectEquals(release->getTextFromValue(release->getValue()), juce::String("50.0 ms"));
+            expectEquals(lookahead->getTextFromValue(lookahead->getValue()), juce::String("2.00 ms"));
+
+            drive->setValue(6.0, juce::sendNotificationSync);
+            expectWithinAbsoluteError(raw(r.processor, ParamIDs::limiterDrive), 6.0f, 1.0e-4f);
+            expectEquals(drive->getTextFromValue(drive->getValue()), juce::String("+6.0 dB"));
+            output->setValue(0.5, juce::sendNotificationSync);
+            expectWithinAbsoluteError(raw(r.processor, ParamIDs::outputLevel), 0.5f, 1.0e-6f);
+            expectEquals(output->getTextFromValue(output->getValue()), juce::String("-6.0 dB"));
+            release->setValue(1000.0, juce::sendNotificationSync);
+            expectEquals(release->getTextFromValue(release->getValue()), juce::String("1.00 s"));
+
+            set(r.processor, ParamIDs::limiterHold, 50.0f);
+            expectWithinAbsoluteError((float) hold->getValue(), 50.0f, 1.0e-3f, "Follows the host");
+            set(r.processor, ParamIDs::limiterLookahead, 10.0f);
+            expectEquals(lookahead->getTextFromValue(lookahead->getValue()), juce::String("10.0 ms"));
+        }
+
+        beginTest("(d) The meters read the render: Output its loudest sample per side, Input and Gain Reduction what the limiter saw and did");
+        {
+            Rig r;
+            fiveLayersAtFullLevel(r.processor);
+            setLimiter(r.processor, true, 12.0f);
+            r.editor.showPage(Page::limiter);
+            const auto out = render(r.processor, 0.3);
+            r.editor.tickMeters(1.0 / 30.0);
+
+            const auto& display = r.editor.getMeterDisplay();
+            expectWithinAbsoluteError(display.outputDb(0), renderPeakDb(out.left), 0.01f);
+            expectWithinAbsoluteError(display.outputDb(1), renderPeakDb(out.right), 0.01f);
+            expectWithinAbsoluteError(display.outputDb(0), LimiterMeters::toDb(0.8f), 0.05f, "At the output level: the limit");
+            expectGreaterThan(display.inputDb(), 12.0f, "Driven well over full scale");
+            expectLessThan(display.reductionDb(), -12.0f, "Deep reduction");
+
+            auto* stripLeft = find<LimiterMeters::Bar>(r.strip, LimiterMeters::Strip::outputLeftID);
+            auto* stripReduction = find<LimiterMeters::Bar>(r.strip, LimiterMeters::Strip::reductionID);
+            auto* pageLeft = find<LimiterMeters::Bar>(r.page, LimiterPage::outputLeftMeterID);
+            auto* pageInput = find<LimiterMeters::Bar>(r.page, LimiterPage::inputMeterID);
+            expectWithinAbsoluteError(stripLeft->getShownDb(), display.outputDb(0), 0.03f, "The strip shows it");
+            expectWithinAbsoluteError(stripReduction->getShownDb(), display.reductionDb(), 0.03f);
+            expectWithinAbsoluteError(pageLeft->getShownDb(), display.outputDb(0), 0.03f, "The page shows it");
+            expectWithinAbsoluteError(pageInput->getShownDb(), display.inputDb(), 0.03f);
+
+            const float heldOut = std::max(display.outputHoldDb(0), display.outputHoldDb(1));
+            expectEquals(find<juce::Label>(r.page, LimiterPage::outputReadoutID)->getText(), Limiter::decibelText(heldOut));
+            expectEquals(find<juce::Label>(r.page, LimiterPage::outputReadoutID)->getText(), juce::String("-1.9 dB"));
+            expectEquals(find<juce::Label>(r.page, LimiterPage::reductionReadoutID)->getText(), Limiter::decibelText(display.reductionHoldDb()));
+        }
+
+        beginTest("(e) Then silence: the bars fall at 20 dB a second; the peak hold stays 1.5 s, then drops to the bar");
+        {
+            Rig r;
+            fiveLayersAtFullLevel(r.processor);
+            setLimiter(r.processor, true, 12.0f);
+            render(r.processor, 0.3);
+            r.editor.tickMeters(1.0 / 30.0);
+            const auto& display = r.editor.getMeterDisplay();
+            const float peak = display.outputDb(0), reduction = display.reductionDb();
+
+            r.editor.tickMeters(0.5);
+            expectWithinAbsoluteError(display.outputDb(0), peak - 10.0f, 1.0e-3f);
+            expectWithinAbsoluteError(display.reductionDb(), reduction + 10.0f, 1.0e-3f, "Gain reduction returns at the same rate");
+            expectWithinAbsoluteError(display.outputHoldDb(0), peak, 1.0e-6f, "Held");
+
+            r.editor.tickMeters(0.9);
+            expectWithinAbsoluteError(display.outputHoldDb(0), peak, 1.0e-6f, "Still held at 1.4 s");
+            r.editor.tickMeters(0.2);
+            expectWithinAbsoluteError(display.outputHoldDb(0), peak - 32.0f, 1.0e-3f, "At 1.6 s, down to the bar");
+
+            r.editor.tickMeters(5.0);
+            expect(display.outputDb(0) < LimiterMeters::kLevelBottomDb && display.outputHoldDb(0) < LimiterMeters::kLevelBottomDb, "Empty");
+            expect(juce::exactlyEqual(display.reductionDb(), 0.0f), "No reduction");
+            r.editor.showPage(Page::limiter);
+            expectEquals(find<juce::Label>(r.page, LimiterPage::outputReadoutID)->getText(), juce::String("-inf"), "Shown on arrival, not a poll later");
+            expectEquals(find<juce::Label>(r.page, LimiterPage::reductionReadoutID)->getText(), juce::String("0.0 dB"));
+        }
+
+        beginTest("(f) The clip light: lit by an output over 0 dBFS, on the strip and the page alike, until either is clicked; never with the limiter on");
+        {
+            Rig r;
+            fiveLayersAtFullLevel(r.processor);
+            setLimiter(r.processor, true, 24.0f);
+            set(r.processor, ParamIDs::outputLevel, 1.0f);
+            r.editor.showPage(Page::limiter);
+            auto* stripClip = find<LimiterMeters::ClipLight>(r.strip, LimiterMeters::Strip::clipID);
+            auto* pageClip = find<LimiterMeters::ClipLight>(r.page, LimiterPage::clipID);
+
+            render(r.processor, 0.3);
+            r.editor.tickMeters(1.0 / 30.0);
+            expect(! stripClip->isLit() && ! pageClip->isLit(), "On, at full scale and driven 24 dB: no clip");
+
+            set(r.processor, ParamIDs::limiterOn, 0.0f);
+            render(r.processor, 0.3);
+            r.editor.tickMeters(1.0 / 30.0);
+            expect(stripClip->isLit() && pageClip->isLit(), "Off and hot: lit on both");
+
+            render(r.processor, 0.05);   // nothing after the kick's start... still over: stays lit
+            r.editor.tickMeters(3.0);
+            expect(stripClip->isLit(), "Latched");
+
+            const juce::MouseEvent click(juce::Desktop::getInstance().getMainMouseSource(), {}, juce::ModifierKeys(), 1.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                         stripClip, stripClip, juce::Time::getCurrentTime(), {}, juce::Time::getCurrentTime(), 1, false);
+            stripClip->mouseDown(click);
+            expect(! stripClip->isLit() && ! r.processor.getLimiterMeters().hasClipped(), "Cleared by a click");
+            r.editor.tickMeters(1.0 / 30.0);
+            expect(! pageClip->isLit(), "On the page too");
+        }
+
+        beginTest("(g) While the Limiter page is hidden only the strip redraws; the page catches up when shown");
+        {
+            Rig r;
+            fiveLayersAtFullLevel(r.processor);
+            auto* pageLeft = find<LimiterMeters::Bar>(r.page, LimiterPage::outputLeftMeterID);
+            const float before = pageLeft->getShownDb();
+            render(r.processor, 0.2);
+            r.editor.tickMeters(1.0 / 30.0);
+            expect(juce::exactlyEqual(pageLeft->getShownDb(), before), "Hidden: untouched");
+            expectWithinAbsoluteError(find<LimiterMeters::Bar>(r.strip, LimiterMeters::Strip::outputLeftID)->getShownDb(),
+                                      r.editor.getMeterDisplay().outputDb(0), 0.03f, "The strip moved");
+            r.editor.showPage(Page::limiter);
+            expectWithinAbsoluteError(pageLeft->getShownDb(), r.editor.getMeterDisplay().outputDb(0), 0.03f);
+        }
+    }
+};
+
+static Phase9EditorTest phase9EditorTest;
 
 // ── Test runner entry point ────────────────────────────────────────────────────
 

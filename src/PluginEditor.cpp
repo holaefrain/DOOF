@@ -13,6 +13,7 @@ const char* const DOOFAudioProcessorEditor::keyRootSliderID = "keyRoot";
 const char* const DOOFAudioProcessorEditor::editTabID       = "tabEdit";
 const char* const DOOFAudioProcessorEditor::fxTabID         = "tabFX";
 const char* const DOOFAudioProcessorEditor::eqTabID         = "tabEQ";
+const char* const DOOFAudioProcessorEditor::limiterTabID    = "tabLimiter";
 
 DOOFAudioProcessorEditor::DOOFAudioProcessorEditor(DOOFAudioProcessor& p)
     : AudioProcessorEditor(&p), audioProcessor(p),
@@ -20,6 +21,8 @@ DOOFAudioProcessorEditor::DOOFAudioProcessorEditor(DOOFAudioProcessor& p)
       subPanel(p.apvts),
       fxPage(p),
       eqPage(p),
+      limiterPage(p),
+      limiterStrip(p.apvts, p.getLimiterMeters()),
       envelopeCanvas(p.getLayer(0).pitchModel, juce::Range<double>(20.0, 220.0),
                      p.getLayer(0).ampModel,   juce::Range<double>(0.0, 1.0),
                      juce::jmax(p.getLayer(0).pitchModel.getLength(), p.getLayer(0).ampModel.getLength()), p)
@@ -209,7 +212,7 @@ DOOFAudioProcessorEditor::DOOFAudioProcessorEditor(DOOFAudioProcessor& p)
     addAndMakeVisible(loadPresetButton);
 
     // Page tabs. Radio buttons, so exactly one is lit.
-    for (auto* tab : { &editTab, &fxTab, &eqTab })
+    for (auto* tab : { &editTab, &fxTab, &eqTab, &limiterTab })
     {
         tab->setClickingTogglesState(true);
         tab->setRadioGroupId(0x5047); // "PG"
@@ -219,12 +222,16 @@ DOOFAudioProcessorEditor::DOOFAudioProcessorEditor(DOOFAudioProcessor& p)
     editTab.setComponentID(editTabID);
     fxTab.setComponentID(fxTabID);
     eqTab.setComponentID(eqTabID);
+    limiterTab.setComponentID(limiterTabID);
     editTab.setToggleState(true, juce::dontSendNotification);
     editTab.onClick = [this] { showPage(Page::edit); };
     fxTab.onClick   = [this] { showPage(Page::fx); };
     eqTab.onClick   = [this] { showPage(Page::eq); };
+    limiterTab.onClick = [this] { showPage(Page::limiter); };
     addChildComponent(fxPage);
     addChildComponent(eqPage);
+    addChildComponent(limiterPage);
+    addAndMakeVisible(limiterStrip);
     // 700 tall: the Sub panel (Phase 6) and the page tabs (Phase 7) share what the canvas used to have.
     setSize(800, 700);
 
@@ -236,6 +243,7 @@ DOOFAudioProcessorEditor::DOOFAudioProcessorEditor(DOOFAudioProcessor& p)
 
     // After setSize, so the placeholder already has the canvas's bounds if it is the one shown.
     refreshContextualPanel();
+    lastMeterTickMs = juce::Time::getMillisecondCounterHiRes();
     startTimerHz(kPollHz);
 
     // Undo/redo shortcuts need somewhere to land initially; a click on
@@ -271,12 +279,17 @@ void DOOFAudioProcessorEditor::resized()
     editTab.setBounds(tabRow.removeFromLeft(80).reduced(2));
     fxTab.setBounds(tabRow.removeFromLeft(80).reduced(2));
     eqTab.setBounds(tabRow.removeFromLeft(80).reduced(2));
+    limiterTab.setBounds(tabRow.removeFromLeft(80).reduced(2));
     loadPresetButton.setBounds(tabRow.removeFromRight(70).reduced(2));
     savePresetButton.setBounds(tabRow.removeFromRight(70).reduced(2));
 
-    // Everything below the tabs is the FX or EQ page when one shows.
+    // The limiter's strip in the space between, on every page.
+    limiterStrip.setBounds(tabRow.reduced(6, 0));
+
+    // Everything below the tabs is the FX, EQ or Limiter page when one shows.
     fxPage.setBounds(bounds);
     eqPage.setBounds(bounds);
+    limiterPage.setBounds(bounds);
 
     auto topBar = bounds.removeFromTop(24);
     pitchLogToggle.setBounds(topBar.removeFromLeft(160).reduced(2));
@@ -400,6 +413,43 @@ void DOOFAudioProcessorEditor::timerCallback()
 
     // Sustain can be automated too; the canvas draws the loop band only while it is on.
     envelopeCanvas.setSustainLoopShown(layerSustainParams[(size_t) selectedLayer]->load() > 0.5f);
+
+    // Wall-clock time, so the meters fall even when no audio arrives at all.
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    tickMeters(juce::jmax(0.0, (now - lastMeterTickMs) / 1000.0));
+    lastMeterTickMs = now;
+}
+
+void DOOFAudioProcessorEditor::tickMeters(double elapsedSeconds)
+{
+    meterDisplay.update(audioProcessor.getLimiterMeters().take(), elapsedSeconds);
+    limiterStrip.refresh(meterDisplay);
+    if (limiterPage.isVisible())
+        limiterPage.refresh(meterDisplay);
+}
+
+juce::TextButton& DOOFAudioProcessorEditor::tabFor(Page page)
+{
+    switch (page)
+    {
+        case Page::fx:      return fxTab;
+        case Page::eq:      return eqTab;
+        case Page::limiter: return limiterTab;
+        case Page::edit:    break;
+    }
+    return editTab;
+}
+
+juce::Component* DOOFAudioProcessorEditor::pageComponentFor(Page page)
+{
+    switch (page)
+    {
+        case Page::fx:      return &fxPage;
+        case Page::eq:      return &eqPage;
+        case Page::limiter: return &limiterPage;
+        case Page::edit:    break;
+    }
+    return nullptr;
 }
 
 std::vector<juce::Component*> DOOFAudioProcessorEditor::editPageFixtures()
@@ -416,17 +466,15 @@ void DOOFAudioProcessorEditor::showPage(Page page)
     currentPage = page;
     const bool edit = (page == Page::edit);
 
-    auto& tab = edit ? editTab : (page == Page::fx ? fxTab : eqTab);
-    tab.setToggleState(true, juce::dontSendNotification);
+    tabFor(page).setToggleState(true, juce::dontSendNotification);
 
     for (auto* component : editPageFixtures())
         component->setVisible(edit);
 
     // The outgoing page goes first: hiding the EQ page is what stops the analyzer.
-    if (page != Page::fx)
-        fxPage.setVisible(false);
-    if (page != Page::eq)
-        eqPage.setVisible(false);
+    for (auto other : { Page::fx, Page::eq, Page::limiter })
+        if (other != page)
+            pageComponentFor(other)->setVisible(false);
 
     if (edit)
     {
@@ -443,7 +491,11 @@ void DOOFAudioProcessorEditor::showPage(Page page)
                  &ampLengthCaption, &ampLengthValue })
             component->setVisible(false);
 
-        (page == Page::fx ? static_cast<juce::Component&>(fxPage) : eqPage).setVisible(true);
+        pageComponentFor(page)->setVisible(true);
+
+        // Drawn at once rather than at the next poll, which would show it empty for a frame.
+        if (page == Page::limiter)
+            limiterPage.refresh(meterDisplay);
     }
 }
 
