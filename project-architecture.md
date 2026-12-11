@@ -91,7 +91,7 @@ Grouped by subsystem. The **Tier** column is our build priority: **C** = core/ea
 ### 3.0 Voicing & signal path — Tier C
 - **Monophonic.** One kick sounds at a time. A new trigger **chokes** the currently ringing tail — the previous voice is cut (short anti-click fade or brief crossfade) and the new one starts immediately.
 - **Mono core, stereo after FX.** The synth engine, layers, mixer, and dry kick are **mono**. Stereo is introduced only downstream by FX that produce it (reverb, delay, ring mod). The output bus is stereo so those effects have somewhere to live.
-- **DC blocker** on the output (high-pass roughly 5–20 Hz, *cutoff revisitable*).
+- **DC blocker** at 10 Hz, just before the limiter, so no filter after the limiter can push a peak back over it (decided 2026-12-08).
 - `ScopedNoDenormals` in `processBlock` to avoid denormal CPU spikes in long tails/reverb decays.
 
 **Voice state machine (single global voice):**
@@ -159,7 +159,7 @@ Define and verify this state machine on paper before Phase 1; it's cheap now and
 - **Output EQ** of up to **8 bands, used as a 3-, 4- or 8-band EQ**, after the master FX, with a **real-time spectral analyzer** on its own EQ page. (Deep dive §7.2.)
 
 ### 3.9 Output stage — Tier L
-- **Master limiter**: adjustable release + lookahead; pre/post gain selection.
+- **Limiter**: a brickwall sample-peak limiter after the Output EQ, linked stereo, with **Drive** into it and the **output level** after it, so the output level is the loudest peak there can be. Hold, Release and Lookahead; On by default. Input, Gain Reduction and Output meters with a clip light. (Deep dive §7.6.)
 
 ### 3.10 Triggering / input — Tier M/L
 - Standard **MIDI** note triggering; **Gate** (note length sets kick length); **Velocity**, **Portamento**, **Keytrack**, **Pitch Wheel**.
@@ -189,7 +189,7 @@ Single window. Eight regions:
 5. **Canvas toolbar** — log/lin, pitch snap, phase lock, zoom, pan, length.
 6. **Contextual parameter panel** — swaps with the selected layer's type.
 7. **FX macros** — 4 assignable macro knobs (full rack on the FX page).
-8. **Master** — output meter, limiter on/off, pre/post gain.
+8. **Master** — in the tab row on every page: the limiter's On switch, a gain-reduction meter, the left/right output meters and the clip light. The Limiter page holds the large meters and every control.
 
 **Layout strategy:** build **paged** first (simpler component tree, easier debugging); keep panels position-agnostic; add the single-dense-screen arrangement later as a second layout; only then decide whether to expose a user toggle (stored in plugin state). Resizable window; single-screen needs a larger minimum size.
 
@@ -253,8 +253,8 @@ Each phase lists what to **Build** and a concrete **Verify** test you can actual
 - **Verify:** Set an EQ band and sweep a sine through it — measured gain at the band frequency matches the control within tolerance. Feed a 1 kHz sine — the analyzer peak sits at 1 kHz at the correct level. Run a stall/thread check with the analyzer active — **no audio-thread blocking**; CPU within budget. **Pass = measured EQ response + correct analyzer + no stalls.**
 
 ### Phase 9 — Master limiter + output
-- **Build:** Limiter with adjustable release + lookahead; pre/post gain; output metering.
-- **Verify:** Send a hot signal at several settings and render — assert the **peak never exceeds the ceiling**. Confirm the plugin reports its lookahead latency (check delay compensation in the DAW). A/B light settings (transparent) vs aggressive (no pumping at sane release). **Pass = ceiling never breached + latency reported.**
+- **Build:** a brickwall limiter after the Output EQ with Drive, Hold, Release and Lookahead; the master gain becomes the output level after it; Input / Gain Reduction / Output meters and a clip light, in the tab row on every page and on a new Limiter page. (§7.6.)
+- **Verify:** nine thresholds fixed before the build (dev-log.md): the limit never passed, exactly, over every rate, setting and block size; latency = FX + lookahead, on or off, with a note's first sample exactly there; bit-identical on vs off below the limit; bass clean (ripple < 0.1 dB, THD < 0.1%) with Hold ≥ 20 ms; Hold and Release timed; older presets load off and render like Phase 8 one lookahead later; click-free changes; meters accurate; CPU under 0.5% of a core with no allocation or waiting. **Pass = all nine, then the hands-on check in Live.**
 
 ### Phase 10 — Triggering
 - **Build:** MIDI velocity/portamento/pitch-wheel/keytrack/gate; MIDI housekeeping (all-notes-off, transport-stop silence); TRIGGER sidechain. (§7.3.)
@@ -288,6 +288,7 @@ Route any of 5 layers through 2 insert FX channels, then a master FX channel; sw
 Layer 1 ┐
 Layer 2 ┤  per-layer assign     Insert A (N module slots) ┐
 Layer 3 ┼──────────────────────► Insert B (N module slots) ┼─► Master FX ─► Output EQ ─► Limiter ─► Out
+                                                          (DC blocker, Drive, limiter, output level: §7.6)
 Layer 4 ┤  (A, B, both, or dry)                            ┘
 Layer 5 ┘
 ```
@@ -299,7 +300,7 @@ Layer 5 ┘
 - **Decided (2026-11-17, user's choices):** six slots per channel; free reordering by drag-to-swap; both a single Compressor module and a Dual Comp module; "Both" routes a layer to the two inserts in parallel at full level. Details and the build decisions are in dev-log.md.
 
 ### 7.2 EQ with spectral analyzer
-- **Output EQ:** after the Master channel, on the stereo signal (linked, no mid/side), before the master gain; the Phase 9 limiter follows it. Up to 8 bands; a band count of 3, 4 or 8 sets how many are in use and shown, and the rest are silent but keep their settings. Each band picks from one append-only type list: Bell, Low Shelf, High Shelf, Low Cut, High Cut (12/24/48 dB/oct), Notch. Per band On, Freq 20 Hz–20 kHz, Gain ±18 dB, Q 0.1–18, Slope; one EQ On switch. One fixed default per band, ordered so every count is a sensible EQ; all flat, so a flat EQ is bit-identical to none.
+- **Output EQ:** after the Master channel, on the stereo signal (linked, no mid/side), before the limiter and the output level (§7.6). Up to 8 bands; a band count of 3, 4 or 8 sets how many are in use and shown, and the rest are silent but keep their settings. Each band picks from one append-only type list: Bell, Low Shelf, High Shelf, Low Cut, High Cut (12/24/48 dB/oct), Notch. Per band On, Freq 20 Hz–20 kHz, Gain ±18 dB, Q 0.1–18, Slope; one EQ On switch. One fixed default per band, ordered so every count is a sensible EQ; all flat, so a flat EQ is bit-identical to none.
 - **Filters:** analog-matched ("decramped") bells and shelves, so the top octave follows the analog curve; Butterworth cuts; a true notch. Minimum-phase, zero latency, double precision. Changes glide (20 ms); type, slope, on/off and count changes fade the band out and in.
 - **Analyzer:** `juce::dsp::FFT`, 8192 points at 44.1/48 kHz (scaled with the sample rate to keep ~6 Hz spacing), Hann, a frame every ~21 ms (87.5% overlap). **The FFT runs off the audio thread** — the audio thread only copies the EQ's input and output and each hit into a lock-free queue, dropping whole spans rather than waiting, and only while the EQ page shows. Traces: the EQ's output (filled), its input (faint), and a per-hit peak hold that clears at each hit and takes in only that hit's own audio. Each trace shows the louder of left and right. Live traces rise at once and fall at 40 dB/s. 20 Hz–20 kHz log axis; spectrum −90 to +6 dB, calibrated so a sine reads its own peak level; EQ curve on its own ±18 dB scale.
 - **EQ page:** a tab after FX. A graph with a handle per band (drag = freq + gain, scroll = Q, double-click = reset, right-click = type/on), a tile per band in use, and one editor row for the selected band.
@@ -330,6 +331,14 @@ Layer 5 ┘
 
 ---
 
+### 7.6 Output stage: limiter and output level
+- **Order:** Output EQ → DC blocker (10 Hz) → **Drive** (−12 to +24 dB) → **limiter** → **output level** (`sub.gain`, host name "Output Level", linear 0–1, default 0.8 = −1.9 dB) → out. Off bypasses Drive and the limiter together; the output level always applies.
+- **Limiter:** brickwall, sample peak, linked stereo. The needed gain is the smallest over the lookahead plus the hold; it is eased down across the lookahead (a moving average) so it is fully down exactly at each peak, held for **Hold** (0–100 ms, default 20), then recovers with **Release** (1 ms–1 s, default 50 ms) as a time constant on the gain in dB. A final clamp catches rounding, and acts only right after a lookahead change. The limit is exact: no output sample above the output level while the limiter is fully on.
+- **Lookahead and latency:** Lookahead 0–10 ms, default 2 ms, not automatable. Reported latency = FX + lookahead, on or off, so switching never moves the kick in time. On/Off crossfades over 20 ms; Drive and the output level glide 20 ms.
+- **Meters:** the audio thread folds each block's peaks into atomics (input after Drive, the deepest gain, left/right output, a latching clip flag); the editor's 30 Hz poll takes them. Peak only. Bars rise at once and fall at 20 dB/s; the Output peak hold and the readouts keep 1.5 s. Scales: Input −60 to +24 dB, Gain Reduction 0 to −24 dB, Output −60 to +6 dB.
+- **State:** version 7. Older states load with the limiter off and its other settings at their defaults; their master gain is the output level, unchanged.
+- **Decided (2026-12-08 / 2026-12-11, user's choices):** everything above, over three design rounds. Details, thresholds and measurements are in dev-log.md.
+
 ## 8. Decision log & open questions
 
 **Decided:** see §0 + §0.5. Engine-first per-feature workflow; analyzer/FFT off the audio thread; mute-wins on solo conflict; oversampling for nonlinear FX; monophonic choke voicing + voice state machine; mono core / stereo after FX; FX domain stereo end-to-end; envelopes precomputed to lookup tables + immutable atomic-pointer snapshot; stable namespaced parameter IDs (never reused/removed); preset = saved state blob with `stateVersion` migration; fixed generic FX slot params; modulation closed to envelopes + 4 macros; DC blocker; `ScopedNoDenormals`; golden-render suite (shares the export render core); unique plugin/manufacturer IDs; factory content via `BinaryData`, user samples/presets on disk; real-time-safety cardinal rule; editor attaches/detaches listeners+timers on open/close; ~30–60 fps shared-timer partial repaints; one-gesture-one-undo; log skew for freq/time params; **Phase 12 (feature-complete + hardware skin) is the committed target**; every phase gated by a conductable Verify test; trimmed Phase 0 (VST3 + Standalone first, AU/CI/golden-harness/multi-host deferred).
@@ -341,10 +350,10 @@ Layer 5 ┘
 - Sidechain: pass-through vs detection-only; kick-band-limited detection.
 - Export: user-selectable bit depth/sample rate; default tail-length cap.
 - Drag-onto-layer behaviour before Phase 13 exists (likely load-as-sample).
-- DC-blocker cutoff value. *(Keytrack reference note decided 2026-11-16: a settable Key Root parameter, default C3 / MIDI 60 — see dev-log.md.)*
-- Total reported latency / PDC consolidation as oversampling + lookahead are added.
+- *(DC-blocker cutoff decided 2026-12-08: 10 Hz, before the limiter - see §3.0.)* *(Keytrack reference note decided 2026-11-16: a settable Key Root parameter, default C3 / MIDI 60 — see dev-log.md.)*
+- *(Total reported latency decided 2026-12-08: FX latency + the limiter's lookahead, the same on or off - see §7.6.)*
 - Test-host list (which DAWs, which "strict" host) — finalize at first multi-host pass (~Phase 3) and confirm for AU in Phase 14.
-- CPU target + reference machine for performance gates. *(Partly decided 2026-12-05: the reference machine is the development Mac mini (Intel Core i5-8500B), and Phase 8 set the Output EQ's and analyzer's budgets - see dev-log.md. Later phases add their own.)*
+- CPU target + reference machine for performance gates. *(Partly decided 2026-12-05: the reference machine is the development Mac mini (Intel Core i5-8500B), Phase 8 set the Output EQ's and analyzer's budgets and Phase 9 the limiter's (under 0.5% of a core at 48 kHz) - see dev-log.md. Later phases add their own.)*
 - macOS signing/notarization details (only at distribution, Phase 14).
 
 ---

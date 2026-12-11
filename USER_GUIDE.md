@@ -1,6 +1,6 @@
 # DOOF — User Guide
 
-DOOF is a kick-drum synthesizer plugin (VST3 + Standalone). This guide reflects the plugin as built through **Phase 7** (the FX section).
+DOOF is a kick-drum synthesizer plugin (VST3 + Standalone). This guide reflects the plugin as built through **Phase 9** (the limiter and the output level).
 
 DOOF is under construction, so parts of the interface describe features that exist and parts are still stubs. Where something isn't built yet, this guide says so rather than leaving you to find out.
 
@@ -59,7 +59,7 @@ Dimming means specifically "silent, and nothing on this layer says why." A muted
 
 One deliberate quirk: **soloing an Off layer does nothing.** An Off layer makes no sound, so letting its solo silence everything else would give you a silent patch with no visible cause.
 
-Layers are summed straight, with no division by how many are active — so turning a layer on never changes how the others sound. Five layers at full level will therefore exceed full scale. That's expected; the master limiter arrives in Phase 9.
+Layers are summed straight, with no division by how many are active — so turning a layer on never changes how the others sound. Five layers at full level will therefore exceed full scale. That's expected: the [limiter](#the-limiter-page) holds the result to the output level.
 
 ---
 
@@ -235,7 +235,7 @@ DOOF holds the lock by bending the pitch very slightly over the tenth of a secon
 
 ## The FX page
 
-The tabs at the top left switch between the **Edit** page (layers, curves, panels), the **FX** page and the [EQ page](#the-eq-page). **Save…** and **Load…** sit at the top right on all three.
+The tabs at the top left switch between the **Edit** page (layers, curves, panels), the **FX** page, the [EQ page](#the-eq-page) and the [Limiter page](#the-limiter-page). **Save…** and **Load…** sit at the top right on all four, with the [limiter's strip](#on-every-page) between them and the tabs.
 
 ### Routing
 
@@ -312,7 +312,7 @@ Oversampling adds a small delay, about 1–1.5 ms per oversampled module at 44.1
 
 The **EQ** tab holds the **Output EQ** and the spectrum analyzer.
 
-The Output EQ shapes the finished sound: it comes after the FX page's Master channel and before the master gain. The **3-Band EQ** module on the FX page is a different thing. Put that in an insert to shape a sound before it's distorted.
+The Output EQ shapes the finished sound: it comes after the FX page's Master channel and before the limiter and the output level. The **3-Band EQ** module on the FX page is a different thing. Put that in an insert to shape a sound before it's distorted.
 
 ### The top row
 
@@ -380,7 +380,7 @@ Behind the curve is the spectrum of the sound, read against the scale on the lef
 Good to know:
 - The live traces jump up at once and fall back at about 40 dB a second, so a kick's shape stays readable as it plays.
 - At each frequency the analyzer shows the louder of left and right. Out-of-phase or one-sided sound, such as a ping-pong delay, never cancels out or reads low.
-- The analyzer reads the sound before the master gain, so its levels are the mix's own.
+- The analyzer reads the sound before the limiter and the output level, so its levels are the mix's own.
 - It runs only while the EQ page is showing. On any other page, or with the window closed, it uses no CPU at all.
 
 ### The band editor
@@ -393,6 +393,61 @@ The row has **Type**, **On**, **Freq**, **Gain**, **Q** and **Slope**:
 - Click a knob's value to type one in; "2.5k" works.
 
 Your DAW sees each band's controls as **Output EQ Band 1–8 On / Type / Freq / Gain / Q / Slope**, plus **Output EQ On**.
+
+---
+
+## The Limiter page
+
+The **Limiter** tab holds the last stage of the kick: the **limiter** and the **output level**.
+
+The kick passes through them in this order, after the [Output EQ](#the-eq-page):
+1. **Drive** pushes the kick into the limiter.
+2. The **limiter** turns down any peak that would go over full scale. It sees each peak coming, so it is already fully down when the peak arrives: no sample ever gets past it.
+3. The **output level** sets how loud the kick leaves DOOF. With the limiter on, it is also the loudest peak the kick can ever have.
+
+A kick that never reaches the limit passes through untouched, sample for sample.
+
+### The controls
+
+| Control | Range | Starts at | What it does |
+|---|---|---|---|
+| **On** | on / off | on | Off bypasses Drive and the limiter together. The output level still applies. |
+| **Drive** | −12 to +24 dB | 0 dB | How hard the kick hits the limiter. More drive means more gain reduction and a louder-sounding kick at the same output level. 0 dB changes nothing. |
+| **Output** | −∞ to 0 dB | −1.9 dB | The output level: how loud the kick leaves DOOF. |
+| **Hold** | 0 to 100 ms | 20 ms | How long the gain stays down after a peak before it starts to recover. 20 ms sits at the knob's centre. |
+| **Release** | 1 ms to 1 s | 50 ms | How fast the gain recovers after the hold. In one Release time it gets back about two-thirds of the way. |
+| **Lookahead** | 0 to 10 ms | 2 ms | How far ahead the limiter sees peaks coming. It is also a delay, which DOOF reports to your DAW. |
+
+Drive and Output glide when you move them, so they never click. Click a knob's value to type one in.
+
+### The meters
+
+- **Input** is what reaches the limiter, after Drive. Its scale goes up to +24 dB, so you can see how far over full scale you're driving it.
+- **Gain Reduction** is how far the limiter is turning the kick down, from 0 to −24 dB.
+- **Output** shows the left and right peaks of what leaves DOOF, from −60 to +6 dB. The yellow line is the peak hold: the loudest peak of the last 1.5 seconds.
+- The number under each meter is its loudest value of the last 1.5 seconds, so a single hit stays readable.
+- **CLIP** lights when any output sample goes over 0 dBFS, and stays lit until you click it. With the limiter on and the output level at 0 dB or below, it never lights.
+
+The meters jump up at once and fall back at 20 dB a second. They read peaks only: there is no RMS or loudness reading.
+
+### On every page
+
+The strip between the tabs and **Save…** shows the limiter wherever you are:
+- the limiter's **On** switch
+- a small **GR** (gain reduction) meter
+- the left and right **Out** meters, with the peak hold
+- the same **CLIP** light. Clicking either light clears both.
+
+### Good to know
+
+- **Switching On or Off never moves the kick in time.** The lookahead delays the kick whether the limiter is on or off.
+- **The delay is the lookahead plus any oversampled FX.** DOOF reports it to your DAW, which compensates. Changing Lookahead changes the delay, so your DAW can't automate it. The other controls can all be automated.
+- **Switching On or Off crossfades over 20 ms**, so it doesn't click mid-kick. For those 20 ms after switching on, a peak can still pass the limit.
+- **Keep Hold at 20 ms or more for bass.** A shorter hold lets the gain move within each cycle of a low tone, which distorts it. With Hold at 0, a 30 Hz tone driven 6 dB into the limiter can pick up as much as 18% distortion. At 20 ms and above it passes clean at every Release.
+- **The factory kick touches the limit.** It peaks 0.12 dB over full scale before the output level, so the limiter takes up to 0.12 dB off the first moments of its hit.
+- **Macros don't reach the limiter.**
+
+Your DAW sees the controls as **Limiter On**, **Limiter Drive**, **Limiter Hold**, **Limiter Release**, **Limiter Lookahead** and **Output Level**. **Output Level** was called **Sub Gain** before; it is the same control, so automation you recorded for it still works.
 
 ---
 
@@ -409,13 +464,13 @@ Loading a preset clears the history: a freshly loaded patch isn't an edit you ca
 
 ## Presets
 
-**Save…** and **Load…** (top right, on every page) write and read a `.doof` file. It holds the complete patch: every layer's type, level, mute, solo and route, each layer's click type, tone and decay, each layer's harmonics, sustain and phase, both envelopes for all five layers (including which nodes are keytracked and phase-locked), each layer's Length and view settings, Tune, Key Root, the master gain, the whole FX section (every slot's module and settings, the insert levels, oversampling, the macros, and what each macro drives), and the Output EQ: its band count, every band's settings, and the analyzer's Input and Peak Hold switches.
+**Save…** and **Load…** (top right, on every page) write and read a `.doof` file. It holds the complete patch: every layer's type, level, mute, solo and route, each layer's click type, tone and decay, each layer's harmonics, sustain and phase, both envelopes for all five layers (including which nodes are keytracked and phase-locked), each layer's Length and view settings, Tune, Key Root, the whole FX section (every slot's module and settings, the insert levels, oversampling, the macros, and what each macro drives), the Output EQ (its band count, every band's settings, and the analyzer's Input and Peak Hold switches), and the limiter's On, Drive, Hold, Release and Lookahead, and the output level.
 
 A preset stores which sample *slot* a Click layer uses, not the file. Renaming or reordering the files in `resources/clicks/` changes what those presets play.
 
 This is the same state your DAW saves with its project, so a patch that sounds right in the plugin will sound right when you reopen the session.
 
-Older `.doof` files still load. A preset saved before layers existed opens as the single-layer patch it described, with the other four layers returned to their factory state. A preset saved before the FX section existed opens with every slot empty and every layer on Dry, which is exactly how it sounded. A preset saved before the Output EQ existed opens with a flat EQ at 4 bands, which changes nothing.
+Older `.doof` files still load. A preset saved before layers existed opens as the single-layer patch it described, with the other four layers returned to their factory state. A preset saved before the FX section existed opens with every slot empty and every layer on Dry, which is exactly how it sounded. A preset saved before the Output EQ existed opens with a flat EQ at 4 bands, which changes nothing. A preset or project saved before the limiter existed opens with the limiter **off** and its other controls at their starting values, so it sounds as it did. What it called the master gain is its output level, unchanged. It plays one lookahead (2 ms) later, which your DAW compensates.
 
 ---
 
@@ -423,7 +478,6 @@ Older `.doof` files still load. A preset saved before layers existed opens as th
 
 So you know where the edges are:
 
-- **The master limiter** (Phase 9).
 - **Sidechain triggering** (Phase 10).
 - **Preset browser and drag-out export** (Phase 11) — for now, presets are plain `.doof` files you manage yourself.
 - **The finished skin** (Phase 12). The current flat dark look is a working surface, not the intended design.
